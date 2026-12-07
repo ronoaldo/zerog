@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 from zerog import __version__
@@ -13,13 +14,25 @@ from zerog.attachments import is_supported_attachment
 from zerog.context import SessionStore
 from zerog.models import (
     DEFAULT_BASE_URL,
+    ResolvedModel,
     ServerConnectionError,
     fetch_server_models,
+    find_llama_backend_dir,
     find_models_ini,
     parse_models_ini,
     resolve_model,
 )
 from zerog.search import SEARCH_PROVIDERS, detect_search_provider
+
+DEFAULT_LITERT_MODEL = "~/.litert-lm/models/gemma4-26b/model.litertlm"
+
+_SERVER_SCRIPTS = {
+    "start": "llama-launcher",
+    "install": "llama-installer",
+    "ping": "llama-ping",
+    "free": "llama-free",
+    "verify": "llama-verify",
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -110,9 +123,35 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Attach an image or PDF file to the prompt (repeatable).",
     )
+    parser.add_argument(
+        "--backend",
+        choices=("openai", "litert"),
+        default=os.environ.get("ZEROG_BACKEND", "openai"),
+        help="Inference backend: openai (llama.cpp/Ollama/LM Studio) or litert (Google LiteRT-LM).",
+    )
+    parser.add_argument(
+        "--litert-backend",
+        choices=("gpu", "npu"),
+        default="gpu",
+        help="Hardware backend when --backend litert is used (default: gpu).",
+    )
 
     subparsers = parser.add_subparsers(dest="subcommand")
     subparsers.add_parser("models", help="List available local models from server and models.ini.")
+    server_parser = subparsers.add_parser(
+        "server",
+        help="Manage the local llama.cpp 16GB VRAM backend (start, install, ping, free, verify).",
+    )
+    server_parser.add_argument(
+        "server_action",
+        choices=tuple(_SERVER_SCRIPTS),
+        help="Action to delegate to backends/llama-cpp/.",
+    )
+    server_parser.add_argument(
+        "server_args",
+        nargs=argparse.REMAINDER,
+        help="Additional arguments forwarded to the underlying llama-* script.",
+    )
     return parser
 
 
@@ -144,6 +183,19 @@ def _cmd_models(base_url: str, models_ini: Path | None) -> int:
     return 0
 
 
+def _cmd_server(action: str, extra_args: list[str]) -> int:
+    backend_dir = find_llama_backend_dir(Path.cwd())
+    if backend_dir is None:
+        print(
+            "Could not locate backends/llama-cpp/ directory from current workspace or repo.",
+            file=sys.stderr,
+        )
+        return 1
+    script = backend_dir / _SERVER_SCRIPTS[action]
+    completed = subprocess.run([str(script), *extra_args], cwd=str(backend_dir))
+    return completed.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for zerog."""
     parser = build_parser()
@@ -151,13 +203,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcommand == "models":
         return _cmd_models(args.base_url, args.models_ini)
+    if args.subcommand == "server":
+        return _cmd_server(args.server_action, args.server_args)
 
     from zerog.agent_runner import RunOptions, run_print, run_repl
 
     cwd = Path.cwd().resolve()
     workspaces = [cwd, *[p.resolve() for p in args.add_dir]]
-    ini_path = find_models_ini(args.models_ini, cwd)
-    resolved = resolve_model(args.model, args.base_url, ini_path)
+    if args.backend == "litert":
+        model_path = args.model or os.environ.get("ZEROG_LITERT_MODEL", DEFAULT_LITERT_MODEL)
+        resolved = ResolvedModel(
+            model_id=model_path,
+            source="litert",
+            ctx_size=65536,
+            server_reachable=True,
+        )
+    else:
+        ini_path = find_models_ini(args.models_ini, cwd)
+        resolved = resolve_model(args.model, args.base_url, ini_path)
     auto_approve = args.dangerously_skip_permissions or args.mode == "auto"
 
     try:
@@ -188,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
         conversation_id=args.conversation_id,
         search_provider=search_provider,
         attachments=tuple(attachments),
+        backend=args.backend,
+        litert_backend=args.litert_backend,
     )
     session_store = SessionStore()
 

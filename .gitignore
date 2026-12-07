@@ -2,3 +2,11 @@
 *.swp
 /logs
 /local-overrides.sh
+backends/llama-cpp/prompts/
+backends/llama-cpp/logs/
+backends/llama-cpp/local-overrides.sh
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/

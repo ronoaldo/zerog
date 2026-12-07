@@ -39,6 +39,8 @@ class RunOptions:
     conversation_id: str | None
     search_provider: SearchProviderConfig | None = None
     attachments: tuple[Path, ...] = ()
+    backend: str = "openai"
+    litert_backend: str = "gpu"
 
 
 def compute_compaction_threshold(ctx_size: int, override: int | None) -> int:
@@ -50,8 +52,8 @@ def compute_compaction_threshold(ctx_size: int, override: int | None) -> int:
 
 
 def build_agent_config(options: RunOptions, session_store: SessionStore, *, interactive: bool) -> Any:
-    """Construct LocalOpenAIAgentConfig(...).lightweight() for the session."""
-    from google.antigravity import LocalOpenAIAgentConfig, types
+    """Construct LocalOpenAIAgentConfig or LiteRTAgentConfig for the session."""
+    from google.antigravity import LiteRTAgentConfig, LocalOpenAIAgentConfig, types
 
     session_store.ensure_dirs()
     primary_ws = options.workspaces[0]
@@ -79,9 +81,7 @@ def build_agent_config(options: RunOptions, session_store: SessionStore, *, inte
     # Suppress noisy internal google_genai.types warning emitted by SDK callable parsing.
     logging.getLogger("google_genai.types").setLevel(logging.ERROR)
 
-    kwargs: dict[str, Any] = {
-        "model": options.resolved_model.model_id,
-        "base_url": options.base_url,
+    common_kwargs: dict[str, Any] = {
         "workspaces": [str(ws.resolve()) for ws in options.workspaces],
         "system_instructions": instructions,
         "compaction_config": types.CompactionConfig(token_threshold=threshold),
@@ -89,13 +89,26 @@ def build_agent_config(options: RunOptions, session_store: SessionStore, *, inte
         "save_dir": str(session_store.save_dir),
     }
     if skills_paths:
-        kwargs["skills_paths"] = skills_paths
+        common_kwargs["skills_paths"] = skills_paths
     if conv_id:
-        kwargs["conversation_id"] = conv_id
+        common_kwargs["conversation_id"] = conv_id
     if options.search_provider is not None:
-        kwargs["tools"] = [make_search_tool(options.search_provider)]
+        common_kwargs["tools"] = [make_search_tool(options.search_provider)]
 
-    cfg = LocalOpenAIAgentConfig(**kwargs).lightweight()
+    if options.backend == "litert":
+        model_path = str(Path(options.resolved_model.model_id).expanduser().resolve())
+        cfg = LiteRTAgentConfig(
+            model_path=model_path,
+            backend=options.litert_backend,
+            **common_kwargs,
+        )
+    else:
+        cfg = LocalOpenAIAgentConfig(
+            model=options.resolved_model.model_id,
+            base_url=options.base_url,
+            **common_kwargs,
+        ).lightweight()
+
     if options.search_provider is not None and cfg.capabilities and cfg.capabilities.enabled_tools is not None:
         if types.BuiltinTools.READ_URL_CONTENT not in cfg.capabilities.enabled_tools:
             cfg.capabilities.enabled_tools.append(types.BuiltinTools.READ_URL_CONTENT)
@@ -333,6 +346,8 @@ async def run_repl(options: RunOptions, session_store: SessionStore) -> int:
                             continue_last=False,
                             conversation_id=None,
                             search_provider=current_options.search_provider,
+                            backend=current_options.backend,
+                            litert_backend=current_options.litert_backend,
                         )
                         should_clear = True
                         break

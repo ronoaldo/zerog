@@ -50,19 +50,45 @@ class ResolvedModel:
     server_reachable: bool
 
 
+def find_llama_backend_dir(cwd: Path | None = None) -> Path | None:
+    """Locate the backends/llama-cpp directory from cwd/parents or repo root."""
+    search_start = (cwd or Path.cwd()).resolve()
+    for directory in (search_start, *search_start.parents):
+        candidate = directory / "backends" / "llama-cpp"
+        if (candidate / "llama-launcher").is_file():
+            return candidate
+
+    repo_candidate = Path(__file__).resolve().parents[2] / "backends" / "llama-cpp"
+    if (repo_candidate / "llama-launcher").is_file():
+        return repo_candidate
+    return None
+
+
 def find_models_ini(explicit_path: Path | None = None, cwd: Path | None = None) -> Path | None:
-    """Locate models.ini from explicit path, cwd/parents, or package repo root."""
+    """Locate models.ini from explicit path, ZEROG_MODELS_INI, cwd/parents, XDG config, or repo."""
     if explicit_path is not None:
         return explicit_path if explicit_path.is_file() else None
 
-    search_start = (cwd or Path.cwd()).resolve()
-    for directory in (search_start, *search_start.parents):
-        candidate = directory / "models.ini"
+    env_ini = os.environ.get("ZEROG_MODELS_INI")
+    if env_ini:
+        candidate = Path(env_ini).expanduser()
         if candidate.is_file():
             return candidate
 
-    # Fallback: repository root when installed editable from <repo>/zerog/src/zerog/models.py
-    repo_candidate = Path(__file__).resolve().parents[3] / "models.ini"
+    search_start = (cwd or Path.cwd()).resolve()
+    for directory in (search_start, *search_start.parents):
+        for rel in (Path("models.ini"), Path("backends") / "llama-cpp" / "models.ini"):
+            candidate = directory / rel
+            if candidate.is_file():
+                return candidate
+
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    cfg_base = Path(xdg_cfg).expanduser() if xdg_cfg else Path.home() / ".config"
+    user_ini = cfg_base / "zerog" / "models.ini"
+    if user_ini.is_file():
+        return user_ini
+
+    repo_candidate = Path(__file__).resolve().parents[2] / "backends" / "llama-cpp" / "models.ini"
     if repo_candidate.is_file():
         return repo_candidate
     return None

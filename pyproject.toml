@@ -12,6 +12,11 @@ dependencies = [
     "google-antigravity",
 ]
 
+[project.optional-dependencies]
+litert = [
+    "litert-lm",
+]
+
 [project.scripts]
 zerog = "zerog.cli:main"
 

@@ -96,6 +96,15 @@ class TestContextAndCli(unittest.TestCase):
         sub_args = parser.parse_args(["models"])
         self.assertEqual(sub_args.subcommand, "models")
 
+        litert_args = parser.parse_args(["--backend", "litert", "--litert-backend", "npu"])
+        self.assertEqual(litert_args.backend, "litert")
+        self.assertEqual(litert_args.litert_backend, "npu")
+
+        srv_args = parser.parse_args(["server", "start", "--port", "1234"])
+        self.assertEqual(srv_args.subcommand, "server")
+        self.assertEqual(srv_args.server_action, "start")
+        self.assertEqual(srv_args.server_args, ["--port", "1234"])
+
 
 if __name__ == "__main__":
     unittest.main()
