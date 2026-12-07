@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zerog"
+version = "0.1.0"
+description = "Local Antigravity-compatible CLI harness for llama.cpp using google-antigravity SDK"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "google-antigravity",
+]
+
+[project.scripts]
+zerog = "zerog.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
