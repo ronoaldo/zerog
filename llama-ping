@@ -32,10 +32,18 @@ fetch_models() {
 get_payload() {
     local model_alias=$1
     local prompt=$2
-    jq -n \
-        --arg model "$model_alias" \
-        --arg prompt "$prompt" \
-        '{model: $model, messages: [{role: "user", content: $prompt}], temperature: 0}'
+    if [ -n "${LLAMA_PING_TEMP:-}" ]; then
+        jq -n \
+            --arg model "$model_alias" \
+            --arg prompt "$prompt" \
+            --argjson temp "$LLAMA_PING_TEMP" \
+            '{model: $model, messages: [{role: "user", content: $prompt}], temperature: $temp}'
+    else
+        jq -n \
+            --arg model "$model_alias" \
+            --arg prompt "$prompt" \
+            '{model: $model, messages: [{role: "user", content: $prompt}]}'
+    fi
 }
 
 call_api() {
