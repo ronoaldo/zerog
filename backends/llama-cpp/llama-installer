@@ -208,12 +208,38 @@ remove_version() {
     log_success "Removed version $target_tag ($target_path)"
 }
 
+# --- Detect GPU Backend Flavor (rocm | vulkan) ---
+detect_gpu_flavor() {
+    local override="${ZEROG_LLAMA_BACKEND:-${ZEROG_GPU_BACKEND:-}}"
+    if [[ -n "$override" ]]; then
+        printf '%s' "${override,,}"
+        return 0
+    fi
+    if [[ -d "/opt/rocm/lib" ]]; then
+        printf 'rocm'
+        return 0
+    fi
+    printf 'vulkan'
+}
+
+select_llama_asset_url() {
+    local json="$1"
+    local flavor="$2"
+    if [[ "$flavor" == "rocm" ]]; then
+        echo "$json" | jq -r '.assets[]? | select(.name | test("ubuntu-rocm.*-x64\\.tar\\.gz$"; "i")) | .browser_download_url' | head -n 1
+    else
+        echo "$json" | jq -r '.assets[]? | select(.name | contains("vulkan-x64.tar.gz")) | .browser_download_url' | head -n 1
+    fi
+}
+
 # --- Resolve Release & Download URL ---
 resolve_release() {
     local req="$1"
     TAG=""
     BUILD_TAG=""
     DOWNLOAD_URL=""
+    GPU_FLAVOR=$(detect_gpu_flavor)
+    log_info "Selected GPU backend flavor: $GPU_FLAVOR"
     local RELEASE_JSON=""
 
     if [[ -z "$req" || "$req" == "latest" || "$req" == "build" || "$req" == "latest-build" ]]; then
@@ -243,8 +269,13 @@ resolve_release() {
         die "Failed to fetch release info for '${req:-latest}' from GitHub."
     fi
 
-    # 1. Check if release contains vulkan-x64 binary asset directly (build releases like bXXXX)
-    DOWNLOAD_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[]? | select(.name | contains("vulkan-x64.tar.gz")) | .browser_download_url' | head -n 1)
+    # 1. Check if release contains requested flavor asset directly (build releases like bXXXX)
+    DOWNLOAD_URL=$(select_llama_asset_url "$RELEASE_JSON" "$GPU_FLAVOR")
+    if [[ ( -z "$DOWNLOAD_URL" || "$DOWNLOAD_URL" == "null" ) && "$GPU_FLAVOR" != "vulkan" ]]; then
+        log_warn "No $GPU_FLAVOR Linux x64 asset found for $TAG; falling back to vulkan."
+        GPU_FLAVOR="vulkan"
+        DOWNLOAD_URL=$(select_llama_asset_url "$RELEASE_JSON" "vulkan")
+    fi
 
     # 2. If not found, check if release has a nightly-tag pointer (semver releases like vX.Y.Z)
     if [[ -z "$DOWNLOAD_URL" || "$DOWNLOAD_URL" == "null" ]]; then
@@ -264,12 +295,17 @@ resolve_release() {
             log_info "Release $TAG references build: $BUILD_TAG"
             local build_json
             build_json=$(curl -s "https://api.github.com/repos/$REPO/releases/tags/$BUILD_TAG")
-            DOWNLOAD_URL=$(echo "$build_json" | jq -r '.assets[]? | select(.name | contains("vulkan-x64.tar.gz")) | .browser_download_url' | head -n 1)
+            DOWNLOAD_URL=$(select_llama_asset_url "$build_json" "$GPU_FLAVOR")
+            if [[ ( -z "$DOWNLOAD_URL" || "$DOWNLOAD_URL" == "null" ) && "$GPU_FLAVOR" != "vulkan" ]]; then
+                log_warn "No $GPU_FLAVOR Linux x64 asset found for $BUILD_TAG; falling back to vulkan."
+                GPU_FLAVOR="vulkan"
+                DOWNLOAD_URL=$(select_llama_asset_url "$build_json" "vulkan")
+            fi
         fi
     fi
 
     if [[ -z "$DOWNLOAD_URL" || "$DOWNLOAD_URL" == "null" ]]; then
-        die "Could not find the download link for the Vulkan x64 binary for tag '$TAG' (build: ${BUILD_TAG:-none})."
+        die "Could not find the download link for the $GPU_FLAVOR x64 binary for tag '$TAG' (build: ${BUILD_TAG:-none})."
     fi
 }
 
@@ -443,6 +479,9 @@ main() {
     resolve_release "$requested_tag"
 
     local install_dir_name="${BUILD_TAG:-$TAG}"
+    if [[ "${GPU_FLAVOR:-vulkan}" == "rocm" ]]; then
+        install_dir_name="${install_dir_name}-rocm"
+    fi
     log_info "Target release: $TAG"
     if [[ -n "$BUILD_TAG" && "$BUILD_TAG" != "$TAG" ]]; then
         log_info "Resolved build directory: $BUILD_TAG"

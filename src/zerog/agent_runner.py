@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 from pathlib import Path
 import readline
 import sys
@@ -15,11 +16,13 @@ from zerog.attachments import (
     extract_inline_attachments,
     merge_attachments,
 )
+from zerog.config import ImageBackendConfig, Mesh3DBackendConfig
 from zerog.context import (
     SessionStore,
     discover_skills_paths,
     load_workspace_instructions,
 )
+from zerog.media import make_generate_3d_tool, make_generate_image_tool
 from zerog.models import ResolvedModel, fetch_server_models, ServerConnectionError
 from zerog.policies import build_policies
 from zerog.search import SearchProviderConfig, make_search_tool
@@ -41,6 +44,10 @@ class RunOptions:
     attachments: tuple[Path, ...] = ()
     backend: str = "openai"
     litert_backend: str = "gpu"
+    image_config: ImageBackendConfig | None = None
+    mesh3d_config: Mesh3DBackendConfig | None = None
+    hf_home: str | None = None
+    models_home: str | None = None
 
 
 def compute_compaction_threshold(ctx_size: int, override: int | None) -> int:
@@ -49,6 +56,49 @@ def compute_compaction_threshold(ctx_size: int, override: int | None) -> int:
         return override
     # Leave ~30% headroom for system prompt, tool definitions, and generation.
     return max(8192, int(ctx_size * 0.7))
+
+
+def _resolve_media_output_dir(output_dir: str, workspace: Path) -> Path:
+    """Resolve configured media output directory relative to the primary workspace."""
+    candidate = Path(output_dir).expanduser()
+    if candidate.is_absolute():
+        return candidate
+    return workspace / candidate
+
+
+def _build_media_instructions(
+    image_cfg: ImageBackendConfig | None,
+    mesh3d_cfg: Mesh3DBackendConfig | None,
+) -> str:
+    """Build concise system instructions for enabled on-demand media generation tools."""
+    image_on = image_cfg is not None and image_cfg.enabled
+    mesh3d_on = mesh3d_cfg is not None and mesh3d_cfg.enabled
+    if not image_on and not mesh3d_on:
+        return ""
+
+    lines = [
+        "\n\n## Local Media Generation",
+        (
+            "Enabled media tools run on-demand via local Vulkan backends (`sd-cli` / "
+            "`trellis-cli`) and automatically unload LLM VRAM during generation before "
+            "saving outputs into the workspace."
+        ),
+    ]
+    if image_on and image_cfg is not None:
+        lines.append(
+            f"- `generate_image`: default preset `{image_cfg.preset}`, "
+            f"output dir `{image_cfg.output_dir}` (via `sd-cli`)."
+        )
+    if mesh3d_on and mesh3d_cfg is not None:
+        lines.append(
+            f"- `generate_3d`: default preset `{mesh3d_cfg.preset}`, "
+            f"output dir `{mesh3d_cfg.output_dir}` (via `trellis-cli`)."
+        )
+    if image_on and mesh3d_on:
+        lines.append(
+            "You can chain `generate_image` into `generate_3d` for Text -> Image -> 3D PBR `.glb` asset workflows."
+        )
+    return "\n".join(lines)
 
 
 def build_agent_config(options: RunOptions, session_store: SessionStore, *, interactive: bool) -> Any:
@@ -67,6 +117,7 @@ def build_agent_config(options: RunOptions, session_store: SessionStore, *, inte
         options.compaction_threshold,
     )
     instructions = load_workspace_instructions(options.workspaces)
+    tools: list[Any] = []
     if options.search_provider is not None:
         instructions += (
             f"\n\n## Web Search\n"
@@ -75,6 +126,42 @@ def build_agent_config(options: RunOptions, session_store: SessionStore, *, inte
             "or documentation you are not certain about, call `search_web` instead of claiming "
             "you lack internet access."
         )
+        tools.append(make_search_tool(options.search_provider))
+
+    media_env: dict[str, str] | None = None
+    extra_media_env: dict[str, str] = {}
+    if options.hf_home and not (os.environ.get("HF_HOME") or "").strip():
+        extra_media_env["HF_HOME"] = str(Path(options.hf_home).expanduser())
+    if options.models_home and not (os.environ.get("ZEROG_MODELS_HOME") or "").strip():
+        extra_media_env["ZEROG_MODELS_HOME"] = str(Path(options.models_home).expanduser())
+    if extra_media_env:
+        media_env = {**os.environ, **extra_media_env}
+
+    if options.image_config is not None and options.image_config.enabled:
+        tools.append(
+            make_generate_image_tool(
+                output_dir=_resolve_media_output_dir(options.image_config.output_dir, primary_ws),
+                base_url=options.base_url,
+                auto_unload_llm=options.image_config.auto_unload_llm,
+                binary=options.image_config.binary,
+                cwd=primary_ws,
+                env=media_env,
+            )
+        )
+
+    if options.mesh3d_config is not None and options.mesh3d_config.enabled:
+        tools.append(
+            make_generate_3d_tool(
+                output_dir=_resolve_media_output_dir(options.mesh3d_config.output_dir, primary_ws),
+                base_url=options.base_url,
+                auto_unload_llm=options.mesh3d_config.auto_unload_llm,
+                binary=options.mesh3d_config.binary,
+                cwd=primary_ws,
+                env=media_env,
+            )
+        )
+
+    instructions += _build_media_instructions(options.image_config, options.mesh3d_config)
     skills_paths = discover_skills_paths(options.workspaces)
     policies = build_policies(auto_approve=options.auto_approve, interactive=interactive)
 
@@ -92,8 +179,8 @@ def build_agent_config(options: RunOptions, session_store: SessionStore, *, inte
         common_kwargs["skills_paths"] = skills_paths
     if conv_id:
         common_kwargs["conversation_id"] = conv_id
-    if options.search_provider is not None:
-        common_kwargs["tools"] = [make_search_tool(options.search_provider)]
+    if tools:
+        common_kwargs["tools"] = tools
 
     if options.backend == "litert":
         model_path = str(Path(options.resolved_model.model_id).expanduser().resolve())
@@ -244,6 +331,16 @@ def _handle_slash_command(
         conv_id = getattr(agent, "conversation_id", None) or "N/A"
         mode = "auto" if options.auto_approve else "ask"
         search_label = options.search_provider.name if options.search_provider else "disabled"
+        image_label = (
+            f"on ({options.image_config.preset})"
+            if options.image_config and options.image_config.enabled
+            else "off"
+        )
+        mesh3d_label = (
+            f"on ({options.mesh3d_config.preset})"
+            if options.mesh3d_config and options.mesh3d_config.enabled
+            else "off"
+        )
         snap = _UsageSnapshot.from_agent(agent)
         print(
             f"\nModel: {options.resolved_model.model_id} ({options.resolved_model.source})\n"
@@ -251,6 +348,8 @@ def _handle_slash_command(
             f"Workspace: {options.workspaces[0].resolve()}\n"
             f"Mode: {mode}\n"
             f"Web search: {search_label}\n"
+            f"Image gen: {image_label}\n"
+            f"3D gen: {mesh3d_label}\n"
             f"Session tokens: {snap.total} (cached: {snap.cached})\n"
             f"Conversation ID: {conv_id}\n"
         )
@@ -348,6 +447,10 @@ async def run_repl(options: RunOptions, session_store: SessionStore) -> int:
                             search_provider=current_options.search_provider,
                             backend=current_options.backend,
                             litert_backend=current_options.litert_backend,
+                            image_config=current_options.image_config,
+                            mesh3d_config=current_options.mesh3d_config,
+                            hf_home=current_options.hf_home,
+                            models_home=current_options.models_home,
                         )
                         should_clear = True
                         break

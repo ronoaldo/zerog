@@ -1,0 +1,473 @@
+#!/usr/bin/env bash
+
+# sd-installer: Automates installation/update of leejet/stable-diffusion.cpp (Vulkan x64)
+# Target: Linux x86_64
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
+source "$SCRIPT_DIR/utils.sh"
+
+# --- Configuration ---
+REPO="leejet/stable-diffusion.cpp"
+INSTALL_BASE="${ZEROG_SD_INSTALL_BASE:-$HOME/.local/share/sd.cpp}"
+BIN_DIR="${ZEROG_BIN_DIR:-$HOME/.local/bin}"
+CLI_NAME="sd-cli"
+SERVER_NAME="sd-server"
+TEMP_DIR=$(mktemp -d -t sd_install_XXXXXX)
+
+# Automatic cleanup on exit (success or error)
+cleanup() {
+    rm -rf "$TEMP_DIR"
+}
+trap cleanup EXIT
+
+# --- GitHub API Helper ---
+github_curl() {
+    local url="$1"
+    shift || true
+    local headers=(-H "Accept: application/vnd.github+json" -H "User-Agent: zerog-sd-installer/0.1")
+    if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+        headers+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    fi
+    curl -fsSL "${headers[@]}" "$url" "$@"
+}
+
+# --- Help Function ---
+show_help() {
+    cat << 'EOF'
+Usage: ./sd-installer [OPTIONS|COMMAND] [TAG_OR_VERSION]
+
+Automates the installation, update, and management of leejet/stable-diffusion.cpp
+(Linux x86_64 Vulkan builds).
+
+Commands & Options:
+  [TAG_OR_VERSION]           Install/update to specified release tag or latest if omitted.
+                             Examples: latest, master-..., vX.Y.Z
+  --list, -l, list           List all locally installed versions and show active.
+  --use, -u, use <VERSION>   Switch active version to a locally installed version.
+  --remove, -r, remove <VER> Remove a locally installed version.
+  --check-only, -c           Check for available updates without installing.
+  --help, -h                 Show this help message.
+
+Environment:
+  GITHUB_TOKEN               Optional GitHub token to avoid API rate limits.
+  ZEROG_SD_INSTALL_BASE      Override install directory (default: ~/.local/share/sd.cpp).
+  ZEROG_BIN_DIR              Override symlink bin directory (default: ~/.local/bin).
+
+EOF
+}
+
+# --- Symlink Helpers ---
+link_binaries() {
+    local target_dir="$1"
+    local actual_cli
+    actual_cli=$(find "$target_dir" -maxdepth 2 -type f -name "$CLI_NAME" | head -n 1)
+    if [[ -z "$actual_cli" ]]; then
+        die "Could not find '$CLI_NAME' binary in $target_dir"
+    fi
+
+    chmod +x "$actual_cli"
+    mkdir -p "$BIN_DIR"
+    ln -sf "$actual_cli" "$BIN_DIR/$CLI_NAME"
+    log_success "Symbolic link created: $BIN_DIR/$CLI_NAME -> $actual_cli"
+
+    local actual_server
+    actual_server=$(find "$target_dir" -maxdepth 2 -type f -name "$SERVER_NAME" | head -n 1)
+    if [[ -n "$actual_server" ]]; then
+        chmod +x "$actual_server"
+        ln -sf "$actual_server" "$BIN_DIR/$SERVER_NAME"
+        log_success "Symbolic link created: $BIN_DIR/$SERVER_NAME -> $actual_server"
+    fi
+}
+
+# --- List Installed Versions ---
+list_installed() {
+    log_step "Installed stable-diffusion.cpp versions in $INSTALL_BASE:"
+
+    if [ ! -d "$INSTALL_BASE" ]; then
+        log_warn "No installations found (directory $INSTALL_BASE does not exist)."
+        return 0
+    fi
+
+    local current_bin_target=""
+    if [ -L "$BIN_DIR/$CLI_NAME" ]; then
+        current_bin_target=$(readlink -f "$BIN_DIR/$CLI_NAME" || true)
+    fi
+
+    local found=0
+    for entry in "$INSTALL_BASE"/*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        local name
+        name=$(basename "$entry")
+        local is_active=0
+
+        local entry_target
+        entry_target=$(readlink -f "$entry" || true)
+        if [[ -n "$current_bin_target" && -n "$entry_target" ]]; then
+            if [[ "$current_bin_target" == "$entry_target"/* ]]; then
+                is_active=1
+            fi
+        fi
+
+        local details=""
+        if [ -L "$entry" ]; then
+            details=" -> $(readlink "$entry")"
+        fi
+
+        if [ "$is_active" -eq 1 ]; then
+            echo -e "  ${COLOR_GREEN}${COLOR_BOLD}* $name$details (active)${COLOR_RESET}"
+        else
+            echo -e "    $name$details"
+        fi
+        found=$((found + 1))
+    done
+
+    if [ "$found" -eq 0 ]; then
+        log_info "No versions found in $INSTALL_BASE."
+    fi
+}
+
+# --- Use Installed Version ---
+use_version() {
+    local req="$1"
+    if [[ -z "$req" ]]; then
+        die "Please specify the version to use (e.g. ./sd-installer --use <tag>)."
+    fi
+
+    local target_tag="$req"
+    if [[ "$req" == "latest" ]]; then
+        target_tag=$(find "$INSTALL_BASE" -mindepth 1 -maxdepth 1 -printf '%T@ %f\n' 2>/dev/null | sort -n | tail -n 1 | awk '{print $2}')
+        if [[ -z "$target_tag" ]]; then
+            die "No installed versions found in $INSTALL_BASE."
+        fi
+        log_info "Selecting most recently installed version: $target_tag"
+    fi
+
+    local target_dir="$INSTALL_BASE/$target_tag"
+    if [ ! -e "$target_dir" ] && [ ! -L "$target_dir" ]; then
+        die "Version '$req' is not installed in $INSTALL_BASE. Run './sd-installer $req' to install it."
+    fi
+
+    local target_real_dir
+    target_real_dir=$(readlink -f "$target_dir")
+    link_binaries "$target_real_dir"
+
+    log_step "Verifying active version..."
+    local ver_out
+    ver_out=$("$BIN_DIR/$CLI_NAME" --version 2>&1 || true)
+    if [[ -n "$ver_out" ]]; then
+        log_info "Active binary: $(echo "$ver_out" | head -n 1)"
+    fi
+}
+
+# --- Remove Installed Version ---
+remove_version() {
+    local req="$1"
+    if [[ -z "$req" ]]; then
+        die "Please specify the version to remove (e.g. ./sd-installer --remove <tag>)."
+    fi
+
+    local target_path="$INSTALL_BASE/$req"
+    if [ ! -e "$target_path" ] && [ ! -L "$target_path" ]; then
+        die "Version '$req' not found in $INSTALL_BASE."
+    fi
+
+    local remove_target
+    remove_target=$(readlink -f "$target_path" || true)
+
+    for link_name in "$CLI_NAME" "$SERVER_NAME"; do
+        if [ -L "$BIN_DIR/$link_name" ]; then
+            local current_target
+            current_target=$(readlink -f "$BIN_DIR/$link_name" || true)
+            if [[ -n "$remove_target" && "$current_target" == "$remove_target"/* ]]; then
+                log_warn "Version $req is currently active. Removing active symlink $BIN_DIR/$link_name."
+                rm -f "$BIN_DIR/$link_name"
+            fi
+        fi
+    done
+
+    if [ -L "$target_path" ]; then
+        rm -f "$target_path"
+        log_success "Removed version alias symlink: $target_path"
+        return 0
+    fi
+
+    for entry in "$INSTALL_BASE"/*; do
+        if [ -L "$entry" ]; then
+            local dest
+            dest=$(readlink "$entry")
+            if [[ "$dest" == "$req" || "$(readlink -f "$entry")" == "$remove_target" ]]; then
+                rm -f "$entry"
+                log_info "Removed referencing symlink: $(basename "$entry") -> $dest"
+            fi
+        fi
+    done
+
+    rm -rf "$target_path"
+    log_success "Removed version $req ($target_path)"
+}
+
+# --- Detect GPU Backend Flavor (rocm | vulkan) ---
+detect_gpu_flavor() {
+    local override="${ZEROG_SD_BACKEND:-${ZEROG_GPU_BACKEND:-}}"
+    if [[ -n "$override" ]]; then
+        printf '%s' "${override,,}"
+        return 0
+    fi
+    if [[ -d "/opt/rocm/lib" ]]; then
+        printf 'rocm'
+        return 0
+    fi
+    printf 'vulkan'
+}
+
+# --- Select Linux x64 Asset ---
+select_sd_asset() {
+    local release_json="$1"
+    local flavor="$2"
+    echo "$release_json" | jq -r --arg fl "$flavor" '
+        .assets[]?
+        | select(
+            (.name | test($fl; "i"))
+            and (.name | test("linux|ubuntu"; "i"))
+            and (.name | test("x86_64|x64|amd64"; "i"))
+            and (.name | test("\\.(zip|tar\\.gz|tgz)$"; "i"))
+        )
+        | .browser_download_url
+    ' | head -n 1
+}
+
+# --- Resolve Release & Download URL ---
+resolve_release() {
+    local req="$1"
+    TAG=""
+    DOWNLOAD_URL=""
+    ASSET_NAME=""
+    GPU_FLAVOR=$(detect_gpu_flavor)
+    log_info "Selected GPU backend flavor: $GPU_FLAVOR"
+    local release_json=""
+
+    if [[ -z "$req" || "$req" == "latest" ]]; then
+        log_step "Fetching latest release info from GitHub ($REPO)..."
+        local releases_list
+        releases_list=$(github_curl "https://api.github.com/repos/$REPO/releases?per_page=10")
+        release_json=$(echo "$releases_list" | jq -c --arg fl "$GPU_FLAVOR" '
+            [.[] | select(
+                (.assets // []) | any(
+                    (.name | test($fl; "i"))
+                    and (.name | test("linux|ubuntu"; "i"))
+                    and (.name | test("x86_64|x64|amd64"; "i"))
+                )
+            )][0] // .[0]
+        ')
+        TAG=$(echo "$release_json" | jq -r '.tag_name')
+    else
+        TAG="$req"
+        log_step "Fetching release info for tag '$TAG' from GitHub ($REPO)..."
+        release_json=$(github_curl "https://api.github.com/repos/$REPO/releases/tags/$TAG")
+    fi
+
+    if [[ -z "$TAG" || "$TAG" == "null" || "$(echo "$release_json" | jq -r '.message // empty')" == "Not Found" ]]; then
+        die "Failed to fetch release info for '${req:-latest}' from GitHub ($REPO)."
+    fi
+
+    DOWNLOAD_URL=$(select_sd_asset "$release_json" "$GPU_FLAVOR")
+    if [[ ( -z "$DOWNLOAD_URL" || "$DOWNLOAD_URL" == "null" ) && "$GPU_FLAVOR" != "vulkan" ]]; then
+        log_warn "No Linux x86_64 $GPU_FLAVOR release asset for tag '$TAG'; falling back to vulkan."
+        GPU_FLAVOR="vulkan"
+        DOWNLOAD_URL=$(select_sd_asset "$release_json" "vulkan")
+    fi
+    if [[ -z "$DOWNLOAD_URL" || "$DOWNLOAD_URL" == "null" ]]; then
+        die "Could not find a Linux x86_64 $GPU_FLAVOR release asset for tag '$TAG'."
+    fi
+    ASSET_NAME=$(basename "$DOWNLOAD_URL")
+}
+
+# --- Check Only Function ---
+check_only() {
+    log_step "Checking for stable-diffusion.cpp updates..."
+    resolve_release "latest"
+    local latest_tag="$TAG"
+
+    if [ -L "$BIN_DIR/$CLI_NAME" ]; then
+        local actual_bin_path
+        actual_bin_path=$(readlink -f "$BIN_DIR/$CLI_NAME" || true)
+        local current_tag=""
+        if [[ -n "$actual_bin_path" && "$actual_bin_path" == "$INSTALL_BASE"/* ]]; then
+            local rel_path="${actual_bin_path#"$INSTALL_BASE"/}"
+            current_tag="${rel_path%%/*}"
+        else
+            current_tag=$(basename "$(dirname "$actual_bin_path")")
+        fi
+
+        log_info "Active version: ${current_tag:-unknown}"
+        log_info "Latest release: $latest_tag"
+        if [[ "$current_tag" == "$latest_tag" ]]; then
+            log_success "You are already using the latest release: $latest_tag"
+        else
+            log_success "A newer release is available: $latest_tag (current: ${current_tag:-none})"
+            log_info "Changelog: https://github.com/$REPO/compare/${current_tag}...$latest_tag"
+            log_info "Run './sd-installer' to update."
+        fi
+    else
+        log_warn "No existing installation found (no symbolic link at $BIN_DIR/$CLI_NAME)."
+        log_info "Latest release available: $latest_tag"
+        log_info "Run './sd-installer' to install."
+    fi
+}
+
+# --- Extract Archive ---
+extract_archive() {
+    local archive_path="$1"
+    local dest_dir="$2"
+    mkdir -p "$dest_dir"
+
+    if [[ "$archive_path" == *.zip ]]; then
+        if command -v unzip &> /dev/null; then
+            unzip -q "$archive_path" -d "$dest_dir"
+        elif command -v python3 &> /dev/null; then
+            python3 -m zipfile -e "$archive_path" "$dest_dir"
+        else
+            die "Cannot extract '$archive_path': neither 'unzip' nor 'python3' is available."
+        fi
+    elif [[ "$archive_path" == *.tar.gz || "$archive_path" == *.tgz ]]; then
+        check_dep "tar"
+        tar -xzf "$archive_path" -C "$dest_dir"
+    else
+        die "Unsupported archive format: $archive_path"
+    fi
+}
+
+# --- Ensure ~/.local/bin in PATH ---
+check_path_configured() {
+    if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
+        log_warn "$BIN_DIR is not in your current PATH."
+        local already_configured=0
+        for rc_file in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile" "$HOME/.zshrc"; do
+            if [ -f "$rc_file" ] && grep -qE '\.local/bin' "$rc_file"; then
+                already_configured=1
+                log_info "$BIN_DIR is already configured in $rc_file. Run 'source $rc_file' or restart your terminal."
+                break
+            fi
+        done
+
+        if [ "$already_configured" -eq 0 ]; then
+            if [ -f "$HOME/.bashrc" ]; then
+                log_warn "Adding $BIN_DIR to PATH in ~/.bashrc"
+                echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.bashrc"
+                log_warn "Please run 'source ~/.bashrc' or restart your terminal to update the PATH."
+            else
+                log_warn "Add $BIN_DIR to your PATH to invoke $CLI_NAME directly."
+            fi
+        fi
+    else
+        log_info "$BIN_DIR is already in the PATH."
+    fi
+}
+
+# --- Main Logic ---
+main() {
+    local requested_tag=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h|help)
+                show_help
+                return 0
+                ;;
+            --list|-l|list)
+                list_installed
+                return 0
+                ;;
+            --use|-u|use)
+                shift
+                use_version "${1:-}"
+                return 0
+                ;;
+            --remove|-r|--delete|remove|delete)
+                shift
+                remove_version "${1:-}"
+                return 0
+                ;;
+            --check-only|-c|check-only|check)
+                check_dep "curl"
+                check_dep "jq"
+                check_only
+                return 0
+                ;;
+            install)
+                shift
+                requested_tag="${1:-latest}"
+                shift || true
+                ;;
+            *)
+                requested_tag="$1"
+                shift
+                ;;
+        esac
+    done
+
+    check_dep "curl"
+    check_dep "jq"
+
+    resolve_release "$requested_tag"
+    log_info "Target release: $TAG"
+
+    local install_dir_name="$TAG"
+    if [[ "${GPU_FLAVOR:-vulkan}" == "rocm" ]]; then
+        install_dir_name="${TAG}-rocm"
+    fi
+    local target_dir="$INSTALL_BASE/$install_dir_name"
+    local existing_cli
+    existing_cli=$(find "$target_dir" -maxdepth 4 -type f -name "$CLI_NAME" 2>/dev/null | head -n 1 || true)
+
+    if [[ -n "$existing_cli" ]]; then
+        log_success "Release $TAG is already installed in $target_dir. Skipping download."
+    else
+        log_info "Installing release $TAG in $target_dir..."
+        mkdir -p "$target_dir"
+
+        local archive_file="$TEMP_DIR/$ASSET_NAME"
+        log_step "Downloading ${GPU_FLAVOR:-vulkan} x64 binary ($ASSET_NAME)..."
+        log_info "Downloading from: $DOWNLOAD_URL"
+        if ! curl -fL "$DOWNLOAD_URL" -o "$archive_file"; then
+            die "Failed to download $DOWNLOAD_URL."
+        fi
+
+        log_step "Extracting files..."
+        local extracted_dir="$TEMP_DIR/extracted"
+        if ! extract_archive "$archive_file" "$extracted_dir"; then
+            die "Failed to extract $archive_file."
+        fi
+
+        local bin_path
+        bin_path=$(find "$extracted_dir" -maxdepth 4 -type f -name "$CLI_NAME" | head -n 1)
+        if [[ -z "$bin_path" ]]; then
+            die "Could not find '$CLI_NAME' binary inside downloaded archive."
+        fi
+
+        local bin_dir_in_archive
+        bin_dir_in_archive=$(dirname "$bin_path")
+        cp -r "$bin_dir_in_archive/." "$target_dir/"
+    fi
+
+    log_step "Configuring symbolic links..."
+    link_binaries "$target_dir"
+    check_path_configured
+
+    log_step "Verifying installation..."
+    local version_output
+    if version_output=$("$BIN_DIR/$CLI_NAME" --version 2>&1); then
+        log_success "sd-installer completed successfully!"
+        log_info "Installed: $TAG"
+        log_info "Binary output: $(echo "$version_output" | head -n 1)"
+    elif "$BIN_DIR/$CLI_NAME" --help &> /dev/null; then
+        log_success "sd-installer completed successfully!"
+        log_info "Installed: $TAG"
+    else
+        die "Verification failed: '$BIN_DIR/$CLI_NAME' could not execute."
+    fi
+}
+
+main "$@"

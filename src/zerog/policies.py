@@ -15,6 +15,8 @@ SAFE_TOOLS = (
     "find_file",
     "search_web",
     "read_url_content",
+    "generate_image",
+    "generate_3d",
 )
 
 

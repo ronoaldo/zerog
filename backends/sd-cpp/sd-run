@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+
+# sd-run: Wrapper CLI for leejet/stable-diffusion.cpp (sd-cli) using sd-models.ini presets
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
+source "$SCRIPT_DIR/utils.sh"
+
+DEFAULT_PRESET="qwen-image-2.1"
+MODELS_DIR=""
+INI_PATH="${ZEROG_SD_MODELS_INI:-$SCRIPT_DIR/sd-models.ini}"
+
+show_help() {
+    cat << 'EOF'
+Usage: sd-run --prompt <text> --output <path.png> [OPTIONS]
+
+Run image generation via stable-diffusion.cpp (sd-cli) using 16 GB VRAM Vulkan presets.
+
+Required Arguments:
+  --prompt, -p <text>      Text prompt describing the image or edit.
+  --output, -o <path.png>  Output PNG image path.
+
+Optional Arguments:
+  --preset <name>          Preset section from sd-models.ini (default: qwen-image-2.1).
+  --width, -W <int>        Output image width in pixels (overrides preset).
+  --height, -H <int>       Output image height in pixels (overrides preset).
+  --steps <int>            Number of diffusion steps (overrides preset).
+  --init-img, -i <path>    Input image path for image-to-image or editing presets.
+  --dry-run                Print the resolved sd-cli command without running it.
+  --help, -h               Show this help message.
+
+Environment:
+  ZEROG_SD_MODELS_DIR      Override base directory for local SD models.
+  ZEROG_MODELS_HOME        If set, resolves models under $ZEROG_MODELS_HOME/sd
+                           (falls back at runtime to ${XDG_DATA_HOME:-~/.local/share}/zerog/models/sd
+                           if that directory already exists).
+  XDG_DATA_HOME            Fallback data root (default: ~/.local/share/zerog/models/sd).
+  ZEROG_SD_MODELS_INI      Override path to sd-models.ini.
+  ZEROG_SD_CLI             Override path to sd-cli executable.
+  ZEROG_SD_DIFFUSION_MODEL Override diffusion model path.
+  ZEROG_SD_LLM             Override LLM text encoder path.
+  ZEROG_SD_MMPROJ          Override vision projector (mmproj) path.
+  ZEROG_SD_VAE             Override VAE path.
+  ZEROG_SD_T5XXL           Override T5-XXL encoder path.
+  ZEROG_SD_CLIP_L          Override CLIP-L encoder path.
+
+EOF
+}
+
+trim() {
+    local val="$1"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    printf '%s' "$val"
+}
+
+is_truthy() {
+    local val
+    val=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')
+    [[ "$val" == "true" || "$val" == "1" || "$val" == "yes" || "$val" == "on" ]]
+}
+
+resolve_models_dir() {
+    local dry_run_mode="${1:-0}"
+    if [[ -n "${ZEROG_SD_MODELS_DIR:-}" ]]; then
+        printf '%s' "$ZEROG_SD_MODELS_DIR"
+        return 0
+    fi
+    local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local xdg_dir="${xdg_data%/}/zerog/models/sd"
+    if [[ -n "${ZEROG_MODELS_HOME:-}" ]]; then
+        local models_dir="${ZEROG_MODELS_HOME%/}/sd"
+        if [[ "$dry_run_mode" -eq 0 && ! -d "$models_dir" && -d "$xdg_dir" ]]; then
+            printf '%s' "$xdg_dir"
+            return 0
+        fi
+        printf '%s' "$models_dir"
+        return 0
+    fi
+    printf '%s' "$xdg_dir"
+}
+
+resolve_model_path() {
+    local raw="$1"
+    if [[ -z "$raw" ]]; then
+        return 0
+    fi
+    if [[ "$raw" == /* || "$raw" == ./* || "$raw" == ../* ]]; then
+        printf '%s' "$raw"
+    elif [[ "$raw" == "~/"* ]]; then
+        printf '%s' "$HOME/${raw#"~/"}"
+    else
+        printf '%s' "$MODELS_DIR/$raw"
+    fi
+}
+
+declare -A PRESET_CFG=()
+
+load_ini_preset() {
+    local ini_file="$1"
+    local target_preset="$2"
+
+    [[ -f "$ini_file" ]] || die "Preset configuration not found: $ini_file"
+
+    local current_section=""
+    local found_preset=0
+    local line=""
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%$'\r'}"
+        local trimmed
+        trimmed=$(trim "$line")
+        [[ -z "$trimmed" || "$trimmed" == \;* || "$trimmed" == \#* ]] && continue
+
+        if [[ "$trimmed" =~ ^\[(.*)\]$ ]]; then
+            current_section=$(trim "${BASH_REMATCH[1]}")
+            if [[ "$current_section" == "$target_preset" ]]; then
+                found_preset=1
+            fi
+            continue
+        fi
+
+        if [[ "$current_section" == "*" || "$current_section" == "$target_preset" ]]; then
+            if [[ "$trimmed" == *=* ]]; then
+                local key="${trimmed%%=*}"
+                local val="${trimmed#*=}"
+                key=$(trim "$key")
+                val=$(trim "$val")
+                PRESET_CFG["$key"]="$val"
+            fi
+        fi
+    done < "$ini_file"
+
+    if [[ "$found_preset" -eq 0 ]]; then
+        die "Preset '$target_preset' not found in $ini_file"
+    fi
+}
+
+find_sd_cli() {
+    if [[ -n "${ZEROG_SD_CLI:-}" ]]; then
+        printf '%s' "$ZEROG_SD_CLI"
+        return 0
+    fi
+    if command -v sd-cli &> /dev/null; then
+        command -v sd-cli
+        return 0
+    fi
+    if [[ -x "$HOME/.local/bin/sd-cli" ]]; then
+        printf '%s' "$HOME/.local/bin/sd-cli"
+        return 0
+    fi
+    return 1
+}
+
+main() {
+    local prompt=""
+    local output=""
+    local preset="$DEFAULT_PRESET"
+    local width=""
+    local height=""
+    local steps=""
+    local init_img=""
+    local dry_run=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h)
+                show_help
+                return 0
+                ;;
+            --prompt|-p)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                prompt="$2"
+                shift 2
+                ;;
+            --output|-o)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                output="$2"
+                shift 2
+                ;;
+            --preset)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                preset="$2"
+                shift 2
+                ;;
+            --width|-W)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                width="$2"
+                shift 2
+                ;;
+            --height|-H)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                height="$2"
+                shift 2
+                ;;
+            --steps)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                steps="$2"
+                shift 2
+                ;;
+            --init-img|-i)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                init_img="$2"
+                shift 2
+                ;;
+            --dry-run)
+                dry_run=1
+                shift
+                ;;
+            *)
+                die "Unknown argument: $1 (run 'sd-run --help' for usage)"
+                ;;
+        esac
+    done
+
+    [[ -n "$prompt" ]] || die "--prompt is required (run 'sd-run --help' for usage)"
+    [[ -n "$output" ]] || die "--output is required (run 'sd-run --help' for usage)"
+
+    MODELS_DIR=$(resolve_models_dir "$dry_run")
+
+    load_ini_preset "$INI_PATH" "$preset"
+
+    local eff_width="${width:-${PRESET_CFG[width]:-1024}}"
+    local eff_height="${height:-${PRESET_CFG[height]:-1024}}"
+    local eff_steps="${steps:-${PRESET_CFG[steps]:-}}"
+    local eff_cfg="${PRESET_CFG[cfg-scale]:-}"
+    local eff_sampler="${PRESET_CFG[sampling-method]:-}"
+
+    local sd_bin=""
+    if ! sd_bin=$(find_sd_cli); then
+        if [[ "$dry_run" -eq 1 ]]; then
+            sd_bin="sd-cli"
+        else
+            die "sd-cli not found in PATH or ~/.local/bin. Run 'zerog server sd install' or '$SCRIPT_DIR/sd-installer'."
+        fi
+    fi
+
+    local cmd=("$sd_bin")
+
+    local model_file="${ZEROG_SD_MODEL:-${PRESET_CFG[model]:-}}"
+    local diffusion_file="${ZEROG_SD_DIFFUSION_MODEL:-${PRESET_CFG[diffusion-model]:-}}"
+    local llm_file="${ZEROG_SD_LLM:-${PRESET_CFG[llm]:-}}"
+    local mmproj_file="${ZEROG_SD_MMPROJ:-${PRESET_CFG[mmproj]:-${PRESET_CFG[llm-vision]:-}}}"
+    local vae_file="${ZEROG_SD_VAE:-${PRESET_CFG[vae]:-}}"
+    local t5xxl_file="${ZEROG_SD_T5XXL:-${PRESET_CFG[t5xxl]:-}}"
+    local clip_l_file="${ZEROG_SD_CLIP_L:-${PRESET_CFG[clip_l]:-}}"
+
+    if [[ -n "$model_file" ]]; then
+        cmd+=(--model "$(resolve_model_path "$model_file")")
+    fi
+    if [[ -n "$diffusion_file" ]]; then
+        cmd+=(--diffusion-model "$(resolve_model_path "$diffusion_file")")
+    fi
+    if [[ -n "$llm_file" ]]; then
+        cmd+=(--llm "$(resolve_model_path "$llm_file")")
+    fi
+    if [[ -n "$mmproj_file" ]]; then
+        cmd+=(--llm_vision "$(resolve_model_path "$mmproj_file")")
+    fi
+    if [[ -n "$vae_file" ]]; then
+        cmd+=(--vae "$(resolve_model_path "$vae_file")")
+    fi
+    if [[ -n "$t5xxl_file" ]]; then
+        cmd+=(--t5xxl "$(resolve_model_path "$t5xxl_file")")
+    fi
+    if [[ -n "$clip_l_file" ]]; then
+        cmd+=(--clip_l "$(resolve_model_path "$clip_l_file")")
+    fi
+
+    cmd+=(-p "$prompt" -o "$output" -W "$eff_width" -H "$eff_height")
+
+    if [[ -n "$eff_steps" ]]; then
+        cmd+=(--steps "$eff_steps")
+    fi
+    if [[ -n "$eff_cfg" ]]; then
+        cmd+=(--cfg-scale "$eff_cfg")
+    fi
+    if [[ -n "$eff_sampler" ]]; then
+        cmd+=(--sampling-method "$eff_sampler")
+    fi
+    if [[ -n "$init_img" ]]; then
+        if [[ "$dry_run" -eq 0 && ! -f "$init_img" ]]; then
+            die "Input image not found: $init_img"
+        fi
+        if is_truthy "${PRESET_CFG[use-ref-image]:-false}"; then
+            cmd+=(-r "$init_img")
+        else
+            cmd+=(--init-img "$init_img")
+        fi
+    fi
+
+    if is_truthy "${PRESET_CFG[offload-to-cpu]:-true}"; then
+        cmd+=(--offload-to-cpu)
+    fi
+    if is_truthy "${PRESET_CFG[diffusion-fa]:-true}"; then
+        cmd+=(--diffusion-fa)
+    fi
+    if is_truthy "${PRESET_CFG[vae-tiling]:-false}"; then
+        cmd+=(--vae-tiling)
+    fi
+    if is_truthy "${PRESET_CFG[mmap]:-false}"; then
+        cmd+=(--mmap)
+    fi
+    if [[ -n "${PRESET_CFG[threads]:-}" ]]; then
+        cmd+=(--threads "${PRESET_CFG[threads]}")
+    fi
+
+    if [[ "$dry_run" -eq 1 ]]; then
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$output")"
+    exec "${cmd[@]}"
+}
+
+main "$@"

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import os
 from typing import Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from zerog.config import SearchConfig, resolve_value
 
 SEARCH_PROVIDERS = ("auto", "brave", "exa", "tavily", "searxng", "none")
 
@@ -22,56 +23,59 @@ class SearchProviderConfig:
     base_url: str | None = None
 
 
-def _first_env(*names: str) -> str | None:
-    for name in names:
-        value = os.environ.get(name, "").strip()
-        if value:
-            return value
-    return None
+def _resolve_provider(
+    name: str,
+    env_names: tuple[str, ...],
+    config_value: str | None,
+    *,
+    is_url: bool = False,
+) -> SearchProviderConfig | None:
+    value = resolve_value(None, env_names, config_value)
+    if not value:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if is_url:
+        return SearchProviderConfig(name=name, base_url=cleaned.rstrip("/"))
+    return SearchProviderConfig(name=name, api_key=cleaned)
 
 
-def detect_search_provider(preferred: str = "auto") -> SearchProviderConfig | None:
-    """Detect or select a web search provider from environment variables."""
-    choice = (preferred or "auto").lower()
+def detect_search_provider(
+    preferred: str | None = "auto",
+    search_config: SearchConfig | None = None,
+) -> SearchProviderConfig | None:
+    """Detect or select a web search provider from env vars with SearchConfig fallback."""
+    fallback_provider = search_config.provider if search_config is not None else None
+    choice = (preferred or fallback_provider or "auto").strip().lower()
     if choice == "none":
         return None
 
-    candidates = {
-        "brave": lambda: (
-            SearchProviderConfig(name="brave", api_key=key)
-            if (key := _first_env("BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"))
-            else None
-        ),
-        "exa": lambda: (
-            SearchProviderConfig(name="exa", api_key=key)
-            if (key := _first_env("EXA_API_KEY"))
-            else None
-        ),
-        "tavily": lambda: (
-            SearchProviderConfig(name="tavily", api_key=key)
-            if (key := _first_env("TAVILY_API_KEY"))
-            else None
-        ),
-        "searxng": lambda: (
-            SearchProviderConfig(name="searxng", base_url=url.rstrip("/"))
-            if (url := _first_env("ZEROG_SEARXNG_URL", "SEARXNG_URL"))
-            else None
-        ),
+    cfg_src = search_config or SearchConfig()
+    specs: dict[str, tuple[tuple[str, ...], str | None, bool]] = {
+        "brave": (("BRAVE_API_KEY", "BRAVE_SEARCH_API_KEY"), cfg_src.brave_api_key, False),
+        "exa": (("EXA_API_KEY",), cfg_src.exa_api_key, False),
+        "tavily": (("TAVILY_API_KEY",), cfg_src.tavily_api_key, False),
+        "searxng": (("ZEROG_SEARXNG_URL", "SEARXNG_URL"), cfg_src.searxng_url, True),
     }
 
     if choice == "auto":
         for name in ("brave", "exa", "tavily", "searxng"):
-            cfg = candidates[name]()
+            env_names, cfg_val, is_url = specs[name]
+            cfg = _resolve_provider(name, env_names, cfg_val, is_url=is_url)
             if cfg is not None:
                 return cfg
         return None
 
-    if choice not in candidates:
+    if choice not in specs:
         raise ValueError(f"Unsupported search provider: {preferred}")
 
-    cfg = candidates[choice]()
+    env_names, cfg_val, is_url = specs[choice]
+    cfg = _resolve_provider(choice, env_names, cfg_val, is_url=is_url)
     if cfg is None:
-        raise ValueError(f"Search provider '{choice}' selected, but required env var is not set.")
+        raise ValueError(
+            f"Search provider '{choice}' selected, but required env var or config value is not set."
+        )
     return cfg
 
 

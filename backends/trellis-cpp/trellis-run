@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+
+# trellis-run: On-demand TRELLIS.2 CLI wrapper with 16 GB VRAM Vulkan presets
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
+source "$SCRIPT_DIR/utils.sh"
+
+# --- Defaults ---
+DEFAULT_PRESET="trellis2-balanced"
+PRESETS_FILE="${ZEROG_TRELLIS_PRESETS_FILE:-$SCRIPT_DIR/trellis-presets.ini}"
+MODELS_DIR=""
+
+# --- Help ---
+show_help() {
+    cat << 'EOF'
+Usage: trellis-run --input <path.png> --output <path.glb> [OPTIONS]
+
+On-demand TRELLIS.2 3D mesh generation wrapper for trellis-cli (--backend Vulkan).
+
+Required:
+  --input, -i <path>         Input conditioning image path (.png/.jpg/.webp).
+  --output, -o <path>        Output 3D asset path (.glb).
+
+Options:
+  --preset, -p <name>        Preset from trellis-presets.ini (default: trellis2-balanced).
+                             Available: trellis2-fast, trellis2-balanced, trellis2-hq
+  --faces <int>              Override target quadric decimation face count.
+  --resolution, --res <int>  Override TRELLIS.2 cascade resolution (512, 1024, 1536).
+  --no-pbr                   Disable PBR texture synthesis (geometry only).
+  --dry-run                  Print the resolved trellis-cli command without executing it.
+  --help, -h                 Show this help message.
+
+Environment:
+  ZEROG_TRELLIS_MODELS_DIR   Override model weights directory.
+  ZEROG_MODELS_HOME          If set, resolves models under $ZEROG_MODELS_HOME/trellis
+                             (falls back at runtime to ${XDG_DATA_HOME:-~/.local/share}/zerog/models/trellis
+                             if that directory already exists).
+  XDG_DATA_HOME              Fallback data root (default: ~/.local/share/zerog/models/trellis).
+  ZEROG_TRELLIS_PRESETS_FILE Override path to trellis-presets.ini.
+  ZEROG_TRELLIS_BIN          Override path to trellis-cli executable.
+EOF
+}
+
+# --- INI Parser ---
+# Reads key=value pairs from the requested [section] in trellis-presets.ini
+load_preset() {
+    local ini_file="$1"
+    local section="$2"
+
+    [[ -f "$ini_file" ]] || die "Presets file not found: $ini_file"
+
+    local parsed
+    parsed=$(awk -v target="$section" '
+        BEGIN { in_sec = 0; found = 0 }
+        /^[[:space:]]*[;#]/ || /^[[:space:]]*$/ { next }
+        /^[[:space:]]*\[.*\][[:space:]]*$/ {
+            sec = $0
+            sub(/^[[:space:]]*\[/, "", sec)
+            sub(/\][[:space:]]*$/, "", sec)
+            if (sec == target) {
+                in_sec = 1
+                found = 1
+            } else {
+                in_sec = 0
+            }
+            next
+        }
+        in_sec && /=/ {
+            idx = index($0, "=")
+            key = substr($0, 1, idx - 1)
+            val = substr($0, idx + 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+            printf "%s=%s\n", key, val
+        }
+        END {
+            if (!found) exit 2
+        }
+    ' "$ini_file") || {
+        local rc=$?
+        if [[ $rc -eq 2 ]]; then
+            die "Unknown preset '$section' in $ini_file"
+        fi
+        die "Failed to parse presets file: $ini_file"
+    }
+
+    PRESET_BACKEND="Vulkan"
+    PRESET_RESOLUTION="1024"
+    PRESET_STEPS="12"
+    PRESET_FACES="100000"
+    PRESET_PBR="true"
+    PRESET_FILL_HOLES="true"
+    PRESET_DECIMATE="true"
+    PRESET_GPU="0"
+
+    while IFS='=' read -r key val; do
+        [[ -n "$key" ]] || continue
+        case "$key" in
+            backend)    PRESET_BACKEND="$val" ;;
+            resolution) PRESET_RESOLUTION="$val" ;;
+            steps)      PRESET_STEPS="$val" ;;
+            faces)      PRESET_FACES="$val" ;;
+            pbr)        PRESET_PBR="$val" ;;
+            fill-holes) PRESET_FILL_HOLES="$val" ;;
+            decimate)   PRESET_DECIMATE="$val" ;;
+            gpu)        PRESET_GPU="$val" ;;
+        esac
+    done <<< "$parsed"
+}
+
+resolve_models_dir() {
+    local dry_run_mode="${1:-0}"
+    if [[ -n "${ZEROG_TRELLIS_MODELS_DIR:-}" ]]; then
+        printf '%s' "$ZEROG_TRELLIS_MODELS_DIR"
+        return 0
+    fi
+    local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local xdg_dir="${xdg_data%/}/zerog/models/trellis"
+    if [[ -n "${ZEROG_MODELS_HOME:-}" ]]; then
+        local models_dir="${ZEROG_MODELS_HOME%/}/trellis"
+        if [[ "$dry_run_mode" -eq 0 && ! -d "$models_dir" && -d "$xdg_dir" ]]; then
+            printf '%s' "$xdg_dir"
+            return 0
+        fi
+        printf '%s' "$models_dir"
+        return 0
+    fi
+    printf '%s' "$xdg_dir"
+}
+
+validate_positive_int() {
+    local name="$1"
+    local val="$2"
+    if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
+        die "Invalid value for $name: '$val' (expected positive integer)"
+    fi
+}
+
+resolve_trellis_bin() {
+    if [[ -n "${ZEROG_TRELLIS_BIN:-}" ]]; then
+        echo "$ZEROG_TRELLIS_BIN"
+        return 0
+    fi
+    if command -v trellis-cli &> /dev/null; then
+        command -v trellis-cli
+        return 0
+    fi
+    if [[ -x "$HOME/.local/bin/trellis-cli" ]]; then
+        echo "$HOME/.local/bin/trellis-cli"
+        return 0
+    fi
+    return 1
+}
+
+format_command() {
+    local out=""
+    local arg
+    for arg in "$@"; do
+        if [[ -n "$out" ]]; then
+            out+=" "
+        fi
+        out+=$(printf '%q' "$arg")
+    done
+    printf '%s\n' "$out"
+}
+
+main() {
+    local input_path=""
+    local output_path=""
+    local preset="$DEFAULT_PRESET"
+    local override_faces=""
+    local override_resolution=""
+    local no_pbr=0
+    local dry_run=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h)
+                show_help
+                return 0
+                ;;
+            --input|-i)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                input_path="$2"
+                shift 2
+                ;;
+            --output|-o)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                output_path="$2"
+                shift 2
+                ;;
+            --preset|-p)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                preset="$2"
+                shift 2
+                ;;
+            --faces)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                override_faces="$2"
+                shift 2
+                ;;
+            --resolution|--res)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                override_resolution="$2"
+                shift 2
+                ;;
+            --no-pbr)
+                no_pbr=1
+                shift
+                ;;
+            --dry-run)
+                dry_run=1
+                shift
+                ;;
+            *)
+                die "Unknown argument: $1 (run --help for usage)"
+                ;;
+        esac
+    done
+
+    [[ -n "$input_path" ]] || die "Missing required argument: --input <path.png>"
+    [[ -n "$output_path" ]] || die "Missing required argument: --output <path.glb>"
+
+    if [[ "$dry_run" -eq 0 && ! -f "$input_path" ]]; then
+        die "Input file not found: $input_path"
+    fi
+
+    MODELS_DIR=$(resolve_models_dir "$dry_run")
+
+    load_preset "$PRESETS_FILE" "$preset"
+
+    local resolution="$PRESET_RESOLUTION"
+    local faces="$PRESET_FACES"
+    local pbr="$PRESET_PBR"
+
+    if [[ -n "$override_resolution" ]]; then
+        resolution="$override_resolution"
+    fi
+    if [[ -n "$override_faces" ]]; then
+        faces="$override_faces"
+    fi
+    if [[ "$no_pbr" -eq 1 ]]; then
+        pbr="false"
+    fi
+
+    validate_positive_int "--resolution" "$resolution"
+    validate_positive_int "--faces" "$faces"
+
+    local trellis_bin=""
+    if trellis_bin=$(resolve_trellis_bin); then
+        :
+    elif [[ "$dry_run" -eq 1 ]]; then
+        trellis_bin="trellis-cli"
+    else
+        die "trellis-cli not found. Install it with 'backends/trellis-cpp/trellis-installer' or 'zerog server trellis install'."
+    fi
+
+    local cmd=(
+        "$trellis_bin"
+        --image "$input_path"
+        --output "$output_path"
+        --models "$MODELS_DIR"
+        --gpu "$PRESET_GPU"
+        --res "$resolution"
+        --steps "$PRESET_STEPS"
+        --xatlas
+    )
+
+    if [[ -n "$PRESET_BACKEND" && "$PRESET_BACKEND" != "auto" ]]; then
+        cmd+=(--backend "$PRESET_BACKEND")
+    fi
+
+    if [[ "$PRESET_BACKEND" == "Vulkan" ]]; then
+        cmd+=(--fa-fast)
+    fi
+
+    if [[ "$pbr" == "false" ]]; then
+        cmd+=(--no-texture)
+    fi
+
+    if [[ "$dry_run" -eq 1 ]]; then
+        format_command "${cmd[@]}"
+        return 0
+    fi
+
+    if [[ ! -d "$MODELS_DIR" ]]; then
+        log_warn "Models directory does not exist yet: $MODELS_DIR"
+    fi
+
+    # Add ROCm runtime libraries (including libomp.so) when installed in /opt/rocm.
+    if [[ -d "/opt/rocm/lib" ]]; then
+        export LD_LIBRARY_PATH="/opt/rocm/lib:/opt/rocm/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+
+    # Avoid NaN/Inf in sparse DiT kernels on AMD RADV Vulkan GPUs without native BF16.
+    if [[ "$PRESET_BACKEND" == "Vulkan" || ! -d "/opt/rocm/lib" ]]; then
+        export GGML_VK_DISABLE_INTEGER_DOT_PRODUCT="${GGML_VK_DISABLE_INTEGER_DOT_PRODUCT:-1}"
+    fi
+
+    mkdir -p "$(dirname "$output_path")"
+    log_step "Running TRELLIS.2 ($preset, ${resolution}³, pbr=$pbr)"
+    log_info "Command: $(format_command "${cmd[@]}")"
+    exec "${cmd[@]}"
+}
+
+main "$@"
