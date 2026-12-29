@@ -16,13 +16,22 @@ from zerog.attachments import (
     extract_inline_attachments,
     merge_attachments,
 )
-from zerog.config import ImageBackendConfig, Mesh3DBackendConfig
+from zerog.config import (
+    AudioConfig,
+    DEFAULT_MEDIA_OUTPUT_DIR,
+    ImageBackendConfig,
+    Mesh3DBackendConfig,
+)
 from zerog.context import (
     SessionStore,
     discover_skills_paths,
     load_workspace_instructions,
 )
-from zerog.media import make_generate_3d_tool, make_generate_image_tool
+from zerog.media import (
+    make_generate_3d_tool,
+    make_generate_audio_tool,
+    make_generate_image_tool,
+)
 from zerog.models import ResolvedModel, fetch_server_models, ServerConnectionError
 from zerog.policies import build_policies
 from zerog.search import SearchProviderConfig, make_search_tool
@@ -46,6 +55,7 @@ class RunOptions:
     litert_backend: str = "gpu"
     image_config: ImageBackendConfig | None = None
     mesh3d_config: Mesh3DBackendConfig | None = None
+    audio_config: AudioConfig | None = None
     hf_home: str | None = None
     models_home: str | None = None
 
@@ -69,19 +79,21 @@ def _resolve_media_output_dir(output_dir: str, workspace: Path) -> Path:
 def _build_media_instructions(
     image_cfg: ImageBackendConfig | None,
     mesh3d_cfg: Mesh3DBackendConfig | None,
+    audio_cfg: AudioConfig | None = None,
 ) -> str:
     """Build concise system instructions for enabled on-demand media generation tools."""
     image_on = image_cfg is not None and image_cfg.enabled
     mesh3d_on = mesh3d_cfg is not None and mesh3d_cfg.enabled
-    if not image_on and not mesh3d_on:
+    audio_on = audio_cfg is not None and audio_cfg.enabled
+    if not image_on and not mesh3d_on and not audio_on:
         return ""
 
     lines = [
         "\n\n## Local Media Generation",
         (
             "Enabled media tools run on-demand via local Vulkan backends (`sd-cli` / "
-            "`trellis-cli`) and automatically unload LLM VRAM during generation before "
-            "saving outputs into the workspace."
+            "`trellis-cli` / `audiocpp_cli`) and automatically unload LLM VRAM during "
+            "generation before saving outputs into the workspace."
         ),
     ]
     if image_on and image_cfg is not None:
@@ -93,6 +105,14 @@ def _build_media_instructions(
         lines.append(
             f"- `generate_3d`: default preset `{mesh3d_cfg.preset}`, "
             f"output dir `{mesh3d_cfg.output_dir}` (via `trellis-cli`)."
+        )
+    if audio_on and audio_cfg is not None:
+        audio_out_dir = audio_cfg.output_dir or DEFAULT_MEDIA_OUTPUT_DIR
+        lines.append(
+            f"- `generate_audio`: default preset `{audio_cfg.preset}`, "
+            f"output dir `{audio_out_dir}` (via `audiocpp_cli`; supports VoxCPM2 TTS, "
+            "Voice Design with `control`, Controllable Voice Cloning with `ref_audio` + "
+            "`control`, and Continuation Voice Cloning with `ref_audio` + `ref_text`)."
         )
     if image_on and mesh3d_on:
         lines.append(
@@ -161,7 +181,29 @@ def build_agent_config(options: RunOptions, session_store: SessionStore, *, inte
             )
         )
 
-    instructions += _build_media_instructions(options.image_config, options.mesh3d_config)
+    if options.audio_config is not None and options.audio_config.enabled:
+        tools.append(
+            make_generate_audio_tool(
+                output_dir=_resolve_media_output_dir(
+                    options.audio_config.output_dir or DEFAULT_MEDIA_OUTPUT_DIR,
+                    primary_ws,
+                ),
+                default_preset=options.audio_config.preset,
+                default_steps=options.audio_config.steps,
+                default_cfg=options.audio_config.cfg,
+                base_url=options.base_url,
+                auto_unload_llm=options.audio_config.auto_unload_llm,
+                binary=options.audio_config.binary,
+                cwd=primary_ws,
+                env=media_env,
+            )
+        )
+
+    instructions += _build_media_instructions(
+        options.image_config,
+        options.mesh3d_config,
+        options.audio_config,
+    )
     skills_paths = discover_skills_paths(options.workspaces)
     policies = build_policies(auto_approve=options.auto_approve, interactive=interactive)
 
@@ -341,6 +383,11 @@ def _handle_slash_command(
             if options.mesh3d_config and options.mesh3d_config.enabled
             else "off"
         )
+        audio_label = (
+            f"on ({options.audio_config.preset})"
+            if options.audio_config and options.audio_config.enabled
+            else "off"
+        )
         snap = _UsageSnapshot.from_agent(agent)
         print(
             f"\nModel: {options.resolved_model.model_id} ({options.resolved_model.source})\n"
@@ -350,6 +397,7 @@ def _handle_slash_command(
             f"Web search: {search_label}\n"
             f"Image gen: {image_label}\n"
             f"3D gen: {mesh3d_label}\n"
+            f"Audio gen: {audio_label}\n"
             f"Session tokens: {snap.total} (cached: {snap.cached})\n"
             f"Conversation ID: {conv_id}\n"
         )
@@ -449,6 +497,7 @@ async def run_repl(options: RunOptions, session_store: SessionStore) -> int:
                             litert_backend=current_options.litert_backend,
                             image_config=current_options.image_config,
                             mesh3d_config=current_options.mesh3d_config,
+                            audio_config=current_options.audio_config,
                             hf_home=current_options.hf_home,
                             models_home=current_options.models_home,
                         )

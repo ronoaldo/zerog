@@ -12,6 +12,7 @@ import sys
 from zerog import __version__
 from zerog.attachments import is_supported_attachment
 from zerog.config import (
+    DEFAULT_MEDIA_OUTPUT_DIR,
     ZerogConfig,
     apply_token_env_defaults,
     default_config_path,
@@ -25,6 +26,7 @@ from zerog.media import (
     MediaResult,
     find_backend_script,
     run_3d_generation,
+    run_audio_generation,
     run_image_generation,
 )
 from zerog.models import (
@@ -53,6 +55,7 @@ _SERVER_SCRIPTS = {
 _MEDIA_SERVER_BACKENDS: dict[str, tuple[str, dict[str, str]]] = {
     "sd": ("sd-cpp", {"install": "sd-installer", "run": "sd-run"}),
     "trellis": ("trellis-cpp", {"install": "trellis-installer", "run": "trellis-run"}),
+    "audio": ("audio-cpp", {"install": "audio-installer", "run": "audio-run"}),
 }
 
 
@@ -172,12 +175,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     server_parser = subparsers.add_parser(
         "server",
-        help="Manage local backends (llama.cpp, sd, trellis).",
+        help="Manage local backends (llama.cpp, sd, trellis, audio).",
     )
     server_parser.add_argument(
         "server_action",
         choices=(*_SERVER_SCRIPTS, *_MEDIA_SERVER_BACKENDS),
-        help="Action for llama.cpp (start|install|ping|free|verify) or media backend (sd|trellis).",
+        help="Action for llama.cpp (start|install|ping|free|verify) or media backend (sd|trellis|audio).",
     )
     server_parser.add_argument(
         "server_args",
@@ -230,6 +233,52 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-unload",
         action="store_true",
         help="Skip unloading llama.cpp VRAM before running 3D generation.",
+    )
+
+    audio_parser = subparsers.add_parser(
+        "audio",
+        help="Generate speech audio (.wav) via audio.cpp (VoxCPM2 TTS, voice design, cloning).",
+    )
+    audio_parser.add_argument("text", help="Text to synthesize into speech.")
+    audio_parser.add_argument("-o", "--output", type=Path, default=None, help="Output WAV path.")
+    audio_parser.add_argument("-p", "--preset", default=None, help="Preset from audio-models.ini.")
+    audio_parser.add_argument(
+        "--control",
+        "--voice",
+        dest="control",
+        default=None,
+        help="Voice design or style control description (prepended as '(<control>)<text>').",
+    )
+    audio_parser.add_argument(
+        "--ref-audio",
+        type=Path,
+        default=None,
+        help="Reference WAV audio path for voice cloning.",
+    )
+    audio_parser.add_argument(
+        "--ref-text",
+        default=None,
+        help="Transcript of --ref-audio for continuation cloning (cannot be combined with --control).",
+    )
+    audio_parser.add_argument("--steps", type=int, default=None, help="Inference step count.")
+    audio_parser.add_argument("--cfg", type=float, default=None, help="Guidance scale (CFG).")
+    audio_parser.add_argument(
+        "--no-unload-llm",
+        "--no-unload",
+        dest="no_unload_llm",
+        action="store_true",
+        help="Skip unloading llama.cpp VRAM before running audio generation.",
+    )
+    audio_parser.add_argument(
+        "--base-url",
+        dest="audio_base_url",
+        default=None,
+        help="Override OpenAI-compatible server base URL for VRAM unloading.",
+    )
+    audio_parser.add_argument(
+        "--binary",
+        default=None,
+        help="Override audio-run or audiocpp_cli executable path.",
     )
 
     return parser
@@ -363,6 +412,33 @@ def _cmd_3d(args: argparse.Namespace, cfg: ZerogConfig, base_url: str) -> int:
     return _report_media_result(result)
 
 
+def _cmd_audio(args: argparse.Namespace, cfg: ZerogConfig, base_url: str) -> int:
+    output_dir = cfg.audio.output_dir or DEFAULT_MEDIA_OUTPUT_DIR
+    output_path = (
+        args.output.expanduser()
+        if args.output is not None
+        else _default_media_output(output_dir, "audio", "wav")
+    )
+    ref_audio = args.ref_audio.expanduser() if args.ref_audio is not None else None
+    effective_base_url = args.audio_base_url or base_url
+    result = run_audio_generation(
+        args.text,
+        output_path,
+        preset=args.preset or cfg.audio.preset,
+        control=args.control,
+        ref_audio=ref_audio,
+        ref_text=args.ref_text,
+        steps=args.steps if args.steps is not None else cfg.audio.steps,
+        cfg=args.cfg if args.cfg is not None else cfg.audio.cfg,
+        base_url=effective_base_url,
+        auto_unload_llm=False if args.no_unload_llm else cfg.audio.auto_unload_llm,
+        binary=args.binary or cfg.audio.binary,
+        cwd=Path.cwd().resolve(),
+        env=apply_token_env_defaults(cfg),
+    )
+    return _report_media_result(result)
+
+
 def _cmd_status(cfg: ZerogConfig, base_url: str, search_provider: str) -> int:
     report = collect_status(cfg, base_url=base_url, search_provider=search_provider)
     print(format_status(report))
@@ -426,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_image(args, cfg, base_url)
     if args.subcommand == "3d":
         return _cmd_3d(args, cfg, base_url)
+    if args.subcommand == "audio":
+        return _cmd_audio(args, cfg, base_url)
 
     backend = str(resolve_value(args.backend, ("ZEROG_BACKEND",), cfg.defaults.backend, "openai"))
     if backend not in ("openai", "litert"):
@@ -489,6 +567,7 @@ def main(argv: list[str] | None = None) -> int:
         litert_backend=args.litert_backend,
         image_config=cfg.image,
         mesh3d_config=cfg.mesh3d,
+        audio_config=cfg.audio,
         hf_home=cfg.defaults.hf_home,
         models_home=cfg.defaults.models_home,
     )

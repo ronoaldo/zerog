@@ -15,10 +15,13 @@ import urllib.error
 
 from zerog.media import (
     MediaResult,
+    _format_voxcpm_text,
     find_backend_script,
     make_generate_3d_tool,
+    make_generate_audio_tool,
     make_generate_image_tool,
     run_3d_generation,
+    run_audio_generation,
     run_image_generation,
     unload_llama_vram,
 )
@@ -519,6 +522,281 @@ class TestMediaModule(unittest.TestCase):
             self.assertTrue(str(mock_3d.call_args.args[1]).endswith(".glb"))
             self.assertIn("failed", report_3d)
             self.assertIn("zerog server trellis install", report_3d)
+
+    def test_format_voxcpm_text_no_space_after_paren(self) -> None:
+        self.assertEqual(_format_voxcpm_text("Olá!", None), "Olá!")
+        self.assertEqual(_format_voxcpm_text("Olá!", "   "), "Olá!")
+        self.assertEqual(
+            _format_voxcpm_text("Olá aventureiro!", "  warm deep voice  "),
+            "(warm deep voice)Olá aventureiro!",
+        )
+
+    def test_run_audio_generation_wrapper_modes_and_unload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_wav = Path(tmpdir) / "nested" / "line.wav"
+            ref_wav = Path(tmpdir) / "ref.wav"
+            fake_wrapper = Path(tmpdir) / "audio-run"
+            fake_wrapper.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+            with (
+                patch("zerog.media.unload_llama_vram", return_value=["gemma-4-26b"]) as mock_unload,
+                patch("zerog.media.find_backend_script", return_value=fake_wrapper),
+                patch("subprocess.run") as mock_run,
+            ):
+                mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+                result = run_audio_generation(
+                    "Olá aventureiro!",
+                    out_wav,
+                    preset="voxcpm2-f16",
+                    control="  warm deep voice  ",
+                    ref_audio=ref_wav,
+                    steps=12,
+                    cfg=2.5,
+                    base_url="http://127.0.0.1:1234/v1",
+                    auto_unload_llm=True,
+                )
+
+            mock_unload.assert_called_once_with("http://127.0.0.1:1234/v1")
+            cmd = mock_run.call_args.args[0]
+            self.assertEqual(
+                cmd,
+                [
+                    str(fake_wrapper),
+                    "--text",
+                    "Olá aventureiro!",
+                    "--output",
+                    str(out_wav),
+                    "--preset",
+                    "voxcpm2-f16",
+                    "--control",
+                    "warm deep voice",
+                    "--ref-audio",
+                    str(ref_wav),
+                    "--steps",
+                    "12",
+                    "--cfg",
+                    "2.5",
+                ],
+            )
+            self.assertTrue(result.ok)
+            self.assertEqual(result.output_path, out_wav)
+            self.assertEqual(result.unloaded_models, ("gemma-4-26b",))
+            self.assertTrue(out_wav.parent.is_dir())
+
+            # Continuation cloning via wrapper passes --ref-text
+            with (
+                patch("zerog.media.find_backend_script", return_value=fake_wrapper),
+                patch("subprocess.run") as mock_run,
+            ):
+                mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+                cont = run_audio_generation(
+                    "A taverna fica ali.",
+                    out_wav,
+                    ref_audio=ref_wav,
+                    ref_text="Transcrição.",
+                    auto_unload_llm=False,
+                )
+            self.assertTrue(cont.ok)
+            self.assertEqual(
+                mock_run.call_args.args[0],
+                [
+                    str(fake_wrapper),
+                    "--text",
+                    "A taverna fica ali.",
+                    "--output",
+                    str(out_wav),
+                    "--preset",
+                    "voxcpm2",
+                    "--ref-audio",
+                    str(ref_wav),
+                    "--ref-text",
+                    "Transcrição.",
+                ],
+            )
+
+    def test_run_audio_generation_audiocpp_cli_fallback_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_wav = Path(tmpdir) / "out.wav"
+            ref_wav = Path(tmpdir) / "ref.wav"
+            fake_cli = Path(tmpdir) / "audiocpp_cli"
+            fake_cli.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+            # Empty text, control+ref_text, and ref_text without ref_audio fail BEFORE unloading VRAM
+            with patch("zerog.media.unload_llama_vram") as mock_unload:
+                empty_res = run_audio_generation("   ", out_wav, base_url="http://127.0.0.1:1234/v1")
+                combo_res = run_audio_generation(
+                    "hi",
+                    out_wav,
+                    control="deep voice",
+                    ref_audio=ref_wav,
+                    ref_text="transcript",
+                    base_url="http://127.0.0.1:1234/v1",
+                )
+                ref_only_res = run_audio_generation(
+                    "hi",
+                    out_wav,
+                    ref_text="transcript",
+                    base_url="http://127.0.0.1:1234/v1",
+                )
+            mock_unload.assert_not_called()
+            self.assertFalse(empty_res.ok)
+            self.assertIn("empty", empty_res.message.lower())
+            self.assertFalse(combo_res.ok)
+            self.assertIn("control", combo_res.message.lower())
+            self.assertIn("ref_text", combo_res.message.lower())
+            self.assertFalse(ref_only_res.ok)
+            self.assertIn("ref_audio", ref_only_res.message.lower())
+            self.assertIn("ref_text", ref_only_res.message.lower())
+
+            # Direct audiocpp_cli fallback for Voice Design verifies NO space after ')'
+            with (
+                patch("zerog.media.find_backend_script", return_value=None),
+                patch(
+                    "shutil.which",
+                    side_effect=lambda name: str(fake_cli) if name == "audiocpp_cli" else None,
+                ),
+                patch("subprocess.run") as mock_run,
+            ):
+                mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+                vd_res = run_audio_generation(
+                    "Olá!",
+                    out_wav,
+                    control="  calm narrator  ",
+                    steps=10,
+                    cfg=2.0,
+                )
+            self.assertTrue(vd_res.ok)
+            self.assertEqual(
+                mock_run.call_args.args[0],
+                [
+                    str(fake_cli),
+                    "--task",
+                    "tts",
+                    "--family",
+                    "voxcpm2",
+                    "--backend",
+                    "vulkan",
+                    "--text",
+                    "(calm narrator)Olá!",
+                    "--out",
+                    str(out_wav),
+                    "--num-inference-steps",
+                    "10",
+                    "--guidance-scale",
+                    "2.0",
+                ],
+            )
+
+            # Direct audiocpp_cli fallback for Continuation Cloning passes ultimate_clone=true
+            with (
+                patch("zerog.media.find_backend_script", return_value=None),
+                patch(
+                    "shutil.which",
+                    side_effect=lambda name: str(fake_cli) if name == "audiocpp_cli" else None,
+                ),
+                patch("subprocess.run") as mock_run,
+            ):
+                mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+                cont_res = run_audio_generation(
+                    "Próxima frase.",
+                    out_wav,
+                    ref_audio=ref_wav,
+                    ref_text="Referência.",
+                )
+            self.assertTrue(cont_res.ok)
+            self.assertEqual(
+                mock_run.call_args.args[0],
+                [
+                    str(fake_cli),
+                    "--task",
+                    "tts",
+                    "--family",
+                    "voxcpm2",
+                    "--backend",
+                    "vulkan",
+                    "--text",
+                    "Próxima frase.",
+                    "--out",
+                    str(out_wav),
+                    "--voice-ref",
+                    str(ref_wav),
+                    "--reference-text",
+                    "Referência.",
+                    "--request-option",
+                    "ultimate_clone=true",
+                ],
+            )
+
+    def test_run_audio_generation_missing_binary_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_wav = Path(tmpdir) / "out.wav"
+            with (
+                patch("zerog.media.find_backend_script", return_value=None),
+                patch("shutil.which", return_value=None),
+                patch("pathlib.Path.is_file", return_value=False),
+            ):
+                result = run_audio_generation("Olá!", out_wav, binary="missing-audio-bin")
+
+            self.assertFalse(result.ok)
+            self.assertIsNone(result.output_path)
+            self.assertIn("zerog server audio install", result.message)
+
+    def test_make_generate_audio_tool_metadata_defaults_and_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gen_dir = Path(tmpdir) / "assets" / "generated"
+            audio_tool = make_generate_audio_tool(
+                output_dir=gen_dir,
+                default_preset="voxcpm2-f16",
+                default_steps=14,
+                default_cfg=2.2,
+                base_url="http://127.0.0.1:1234/v1",
+                cwd=REPO_ROOT,
+            )
+
+            self.assertEqual(audio_tool.__name__, "generate_audio")
+            self.assertIn("Args:", audio_tool.__doc__ or "")
+
+            with patch("zerog.media.run_audio_generation") as mock_audio:
+                mock_audio.return_value = MediaResult(
+                    ok=True,
+                    output_path=gen_dir / "guard.wav",
+                    duration_s=2.34,
+                    unloaded_models=("gemma-4-26b",),
+                    command=("audio-run",),
+                    message="ok",
+                )
+                report = audio_tool(
+                    "Olá aventureiro!",
+                    control="deep guard voice",
+                    output_path="guard.wav",
+                )
+
+            self.assertEqual(mock_audio.call_args.args[0], "Olá aventureiro!")
+            self.assertEqual(mock_audio.call_args.args[1], gen_dir / "guard.wav")
+            self.assertEqual(mock_audio.call_args.kwargs["preset"], "voxcpm2-f16")
+            self.assertEqual(mock_audio.call_args.kwargs["control"], "deep guard voice")
+            self.assertEqual(mock_audio.call_args.kwargs["steps"], 14)
+            self.assertEqual(mock_audio.call_args.kwargs["cfg"], 2.2)
+            self.assertIn("Audio generation succeeded.", report)
+            self.assertIn(str(gen_dir / "guard.wav"), report)
+            self.assertIn("2.34s", report)
+            self.assertIn("gemma-4-26b", report)
+
+            with patch("zerog.media.run_audio_generation") as mock_audio_fail:
+                mock_audio_fail.return_value = MediaResult(
+                    ok=False,
+                    output_path=None,
+                    duration_s=0.05,
+                    unloaded_models=(),
+                    command=(),
+                    message="Install it with `zerog server audio install`.",
+                )
+                fail_report = audio_tool("Teste.")
+
+            self.assertTrue(str(mock_audio_fail.call_args.args[1]).startswith(str(gen_dir)))
+            self.assertTrue(str(mock_audio_fail.call_args.args[1]).endswith(".wav"))
+            self.assertIn("failed", fail_report)
+            self.assertIn("zerog server audio install", fail_report)
 
 
 if __name__ == "__main__":

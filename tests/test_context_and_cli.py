@@ -7,14 +7,21 @@ import io
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
 from zerog import __version__
-from zerog.agent_runner import compute_compaction_threshold
+from zerog.agent_runner import (
+    RunOptions,
+    _build_media_instructions,
+    build_agent_config,
+    compute_compaction_threshold,
+)
 from zerog.cli import build_parser, main
-from zerog.config import load_config
+from zerog.config import AudioConfig, load_config
 from zerog.context import (
     SessionStore,
     discover_skills_paths,
@@ -177,6 +184,48 @@ class TestContextAndCli(unittest.TestCase):
         self.assertEqual(tr_srv.server_action, "trellis")
         self.assertEqual(tr_srv.server_args, ["run", "--dry-run"])
 
+        audio_args = parser.parse_args(
+            [
+                "audio",
+                "Olá aventureiro!",
+                "-o",
+                "guard.wav",
+                "-p",
+                "voxcpm2-f16",
+                "--voice",
+                "warm guard voice",
+                "--ref-audio",
+                "ref.wav",
+                "--ref-text",
+                "Ref transcript",
+                "--steps",
+                "12",
+                "--cfg",
+                "2.5",
+                "--no-unload-llm",
+                "--base-url",
+                "http://127.0.0.1:9000/v1",
+                "--binary",
+                "/custom/audiocpp_cli",
+            ]
+        )
+        self.assertEqual(audio_args.subcommand, "audio")
+        self.assertEqual(audio_args.text, "Olá aventureiro!")
+        self.assertEqual(audio_args.output, Path("guard.wav"))
+        self.assertEqual(audio_args.preset, "voxcpm2-f16")
+        self.assertEqual(audio_args.control, "warm guard voice")
+        self.assertEqual(audio_args.ref_audio, Path("ref.wav"))
+        self.assertEqual(audio_args.ref_text, "Ref transcript")
+        self.assertEqual(audio_args.steps, 12)
+        self.assertEqual(audio_args.cfg, 2.5)
+        self.assertTrue(audio_args.no_unload_llm)
+        self.assertEqual(audio_args.audio_base_url, "http://127.0.0.1:9000/v1")
+        self.assertEqual(audio_args.binary, "/custom/audiocpp_cli")
+
+        au_srv = parser.parse_args(["server", "audio", "run", "--dry-run"])
+        self.assertEqual(au_srv.server_action, "audio")
+        self.assertEqual(au_srv.server_args, ["run", "--dry-run"])
+
     def test_config_subcommands_init_path_check(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "zerog" / "config.toml"
@@ -329,6 +378,189 @@ auto_unload_llm = false
             self.assertEqual(bad_rc, 2)
             self.assertIn("Usage: zerog server trellis", err.getvalue())
 
+            mock_find_script.return_value = Path("/repo/backends/audio-cpp/audio-installer")
+            with patch.dict(os.environ, {}, clear=True):
+                rc_audio_srv = main(
+                    ["--config", str(cfg_path), "server", "audio", "install", "--check-only"]
+                )
+            self.assertEqual(rc_audio_srv, 0)
+            mock_find_script.assert_called_with("audio-cpp", "audio-installer", Path.cwd())
+            audio_cmd, = mock_run.call_args.args
+            self.assertEqual(audio_cmd, ["/repo/backends/audio-cpp/audio-installer", "--check-only"])
+
+    @patch("zerog.cli.run_audio_generation")
+    def test_audio_subcommand_uses_config_defaults_and_overrides(
+        self, mock_audio: MagicMock
+    ) -> None:
+        mock_audio.return_value = MediaResult(
+            ok=True,
+            output_path=Path("out/audio/line.wav"),
+            duration_s=1.5,
+            unloaded_models=("gemma4",),
+            command=("audio-run",),
+            message="Generated out/audio/line.wav in 1.50s.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                """
+[defaults]
+base_url = "http://127.0.0.1:9999/v1"
+
+[audio]
+preset = "voxcpm2-f16"
+steps = 12
+cfg = 2.4
+output_dir = "out/audio"
+auto_unload_llm = true
+binary = "/cfg/audiocpp_cli"
+""",
+                encoding="utf-8",
+            )
+            os.chmod(cfg_path, 0o600)
+
+            with patch.dict(os.environ, {}, clear=True):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "audio",
+                            "Olá aventureiro!",
+                            "--control",
+                            "deep guard voice",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            self.assertIn("Unloaded LLM models from VRAM: gemma4", out.getvalue())
+            self.assertEqual(mock_audio.call_args.args[0], "Olá aventureiro!")
+            self.assertTrue(str(mock_audio.call_args.args[1]).startswith("out/audio/audio_"))
+            self.assertTrue(str(mock_audio.call_args.args[1]).endswith(".wav"))
+            kwargs = mock_audio.call_args.kwargs
+            self.assertEqual(kwargs["preset"], "voxcpm2-f16")
+            self.assertEqual(kwargs["control"], "deep guard voice")
+            self.assertEqual(kwargs["steps"], 12)
+            self.assertEqual(kwargs["cfg"], 2.4)
+            self.assertEqual(kwargs["base_url"], "http://127.0.0.1:9999/v1")
+            self.assertTrue(kwargs["auto_unload_llm"])
+            self.assertEqual(kwargs["binary"], "/cfg/audiocpp_cli")
+
+            # CLI flags override config defaults
+            with patch.dict(os.environ, {}, clear=True):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "audio",
+                            "A taverna fica ali.",
+                            "-o",
+                            "custom.wav",
+                            "-p",
+                            "voxcpm2-q8",
+                            "--ref-audio",
+                            "ref.wav",
+                            "--ref-text",
+                            "Ref.",
+                            "--steps",
+                            "8",
+                            "--cfg",
+                            "1.8",
+                            "--no-unload-llm",
+                            "--base-url",
+                            "http://127.0.0.1:7777/v1",
+                            "--binary",
+                            "/cli/audiocpp_cli",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_audio.call_args.args[1], Path("custom.wav"))
+            kwargs = mock_audio.call_args.kwargs
+            self.assertEqual(kwargs["preset"], "voxcpm2-q8")
+            self.assertEqual(kwargs["ref_audio"], Path("ref.wav"))
+            self.assertEqual(kwargs["ref_text"], "Ref.")
+            self.assertEqual(kwargs["steps"], 8)
+            self.assertEqual(kwargs["cfg"], 1.8)
+            self.assertEqual(kwargs["base_url"], "http://127.0.0.1:7777/v1")
+            self.assertFalse(kwargs["auto_unload_llm"])
+            self.assertEqual(kwargs["binary"], "/cli/audiocpp_cli")
+
+    def test_agent_runner_registers_generate_audio_tool(self) -> None:
+        captured: list[dict] = []
+
+        class _FakeConfig:
+            capabilities = None
+
+            def __init__(self, **kwargs):
+                captured.append(kwargs)
+
+            def lightweight(self):
+                return self
+
+        fake_types = types.SimpleNamespace(CompactionConfig=lambda **kw: kw)
+        fake_sdk = types.SimpleNamespace(
+            LiteRTAgentConfig=_FakeConfig,
+            LocalOpenAIAgentConfig=_FakeConfig,
+            types=fake_types,
+        )
+        fake_google = types.ModuleType("google")
+        fake_google.antigravity = fake_sdk
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            ws.mkdir()
+            store = SessionStore(data_dir=Path(tmp) / "data")
+            resolved = ResolvedModel(
+                model_id="test-m",
+                source="requested",
+                ctx_size=32768,
+                server_reachable=True,
+            )
+
+            opts_enabled = RunOptions(
+                base_url="http://127.0.0.1:1234/v1",
+                resolved_model=resolved,
+                workspaces=[ws],
+                auto_approve=True,
+                show_thoughts=False,
+                compaction_threshold=None,
+                continue_last=False,
+                conversation_id=None,
+                audio_config=AudioConfig(enabled=True, preset="voxcpm2-f16"),
+            )
+            opts_disabled = RunOptions(
+                base_url="http://127.0.0.1:1234/v1",
+                resolved_model=resolved,
+                workspaces=[ws],
+                auto_approve=True,
+                show_thoughts=False,
+                compaction_threshold=None,
+                continue_last=False,
+                conversation_id=None,
+                audio_config=AudioConfig(enabled=False, preset="voxcpm2"),
+            )
+
+            with (
+                patch("zerog.agent_runner.build_policies", return_value=[]),
+                patch.dict(
+                    sys.modules,
+                    {"google": fake_google, "google.antigravity": fake_sdk},
+                ),
+            ):
+                build_agent_config(opts_enabled, store, interactive=False)
+                build_agent_config(opts_disabled, store, interactive=False)
+
+        enabled_tools = [t.__name__ for t in captured[0].get("tools", [])]
+        self.assertIn("generate_audio", enabled_tools)
+        self.assertIn("generate_audio", captured[0]["system_instructions"])
+
+        disabled_tools = [t.__name__ for t in captured[1].get("tools", [])]
+        self.assertNotIn("generate_audio", disabled_tools)
+        self.assertNotIn("generate_audio", _build_media_instructions(None, None, AudioConfig(enabled=False)))
+
     @patch("zerog.cli.resolve_model")
     @patch("zerog.agent_runner.run_print")
     def test_cli_env_config_precedence_in_main(
@@ -425,12 +657,19 @@ preset = "flux-schnell"
             trellis_real.chmod(0o755)
             (local_bin / "trellis-cli").symlink_to(trellis_real)
 
+            audio_real = home / ".local" / "share" / "audio.cpp" / "v0.9.9" / "audiocpp_cli"
+            audio_real.parent.mkdir(parents=True)
+            audio_real.write_text("#!/usr/bin/env bash\necho 'audio.cpp 0.9.9'\n", encoding="utf-8")
+            audio_real.chmod(0o755)
+            (local_bin / "audiocpp_cli").symlink_to(audio_real)
+
             # sd-cli not installed; XDG sd models dir exists while ZEROG_MODELS_HOME/sd does not.
             # HF_HOME is set independently for Hugging Face / llama.cpp and must NOT be used for media models.
             hf_home = root / "hf_root"
             hf_home.mkdir(parents=True)
             models_home = root / "zerog_models"
             (models_home / "trellis").mkdir(parents=True)
+            (models_home / "audio").mkdir(parents=True)
             xdg_sd = home / ".local" / "share" / "zerog" / "models" / "sd"
             xdg_sd.mkdir(parents=True)
 
@@ -453,6 +692,10 @@ preset = "z-image-turbo"
 [mesh3d]
 enabled = false
 preset = "trellis2-hq"
+
+[audio]
+enabled = true
+preset = "voxcpm2-f16"
 """,
                 encoding="utf-8",
             )
@@ -487,6 +730,7 @@ preset = "trellis2-hq"
             self.assertIn(f"ZEROG_MODELS_HOME: {models_home} [config.toml]", rendered)
             self.assertIn(f"sd models: {xdg_sd} [XDG fallback from {models_home / 'sd'}, exists]", rendered)
             self.assertIn(f"trellis models: {models_home / 'trellis'} [ZEROG_MODELS_HOME (config.toml), exists]", rendered)
+            self.assertIn(f"audio models: {models_home / 'audio'} [ZEROG_MODELS_HOME (config.toml), exists]", rendered)
             self.assertIn(f"{local_bin / 'llama'} -> {llama_real}", rendered)
             self.assertIn("b13269 (rocm) | version: 13269 (rocm)", rendered)
             self.assertIn("online @ http://127.0.0.1:4321/v1 (loaded: google-gemma-4-26b-a4b)", rendered)
@@ -494,9 +738,13 @@ preset = "trellis2-hq"
             self.assertIn("not installed (run 'zerog server sd install')", rendered)
             self.assertIn(f"{local_bin / 'trellis-cli'} -> {trellis_real}", rendered)
             self.assertIn("v0.8.1 (vulkan) | trellis-cli 0.8.1", rendered)
+            self.assertIn("audio.cpp:", rendered)
+            self.assertIn(f"{local_bin / 'audiocpp_cli'} -> {audio_real}", rendered)
+            self.assertIn("v0.9.9 (vulkan) | audio.cpp 0.9.9", rendered)
             self.assertIn("search: brave", rendered)
             self.assertIn("image: enabled (preset: z-image-turbo)", rendered)
             self.assertIn("mesh3d: disabled (preset: trellis2-hq)", rendered)
+            self.assertIn("audio: enabled (preset: voxcpm2-f16)", rendered)
 
             # Verify env:ZEROG_MODELS_HOME overrides config.toml models_home
             env_override = {**env, "ZEROG_MODELS_HOME": str(root / "env_models")}

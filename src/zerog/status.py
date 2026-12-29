@@ -20,7 +20,12 @@ _VERSION_DIR_RE = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_BIN_DIRS = frozenset({"bin", "sbin", "local", "usr", "tmp", ""})
-_BACKEND_CONTAINER_DIRS = frozenset({"llama.cpp", "sd.cpp", "trellis.cpp"})
+_BACKEND_CONTAINER_DIRS = frozenset({"llama.cpp", "sd.cpp", "trellis.cpp", "audio.cpp"})
+_MEDIA_MODEL_DIR_ENV_VARS = {
+    "sd": "ZEROG_SD_MODELS_DIR",
+    "trellis": "ZEROG_TRELLIS_MODELS_DIR",
+    "audio": "ZEROG_AUDIO_MODELS_DIR",
+}
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,7 @@ class ZerogStatus:
     search_status: str
     image_status: str
     mesh3d_status: str
+    audio_status: str
 
 
 def _resolve_env_or_config(
@@ -122,10 +128,10 @@ def resolve_media_model_dir(
     environ: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> ModelDirStatus:
-    """Resolve effective model directory for 'sd' or 'trellis' matching wrapper scripts."""
+    """Resolve effective model directory for 'sd', 'trellis', or 'audio' matching wrapper scripts."""
     env = os.environ if environ is None else environ
     home_dir = Path.home() if home is None else home
-    env_var = "ZEROG_SD_MODELS_DIR" if kind == "sd" else "ZEROG_TRELLIS_MODELS_DIR"
+    env_var = _MEDIA_MODEL_DIR_ENV_VARS.get(kind, f"ZEROG_{kind.upper()}_MODELS_DIR")
 
     explicit = (env.get(env_var) or "").strip()
     if explicit:
@@ -354,6 +360,13 @@ def collect_status(
             environ=environ,
             home=home,
         ),
+        resolve_media_model_dir(
+            "audio",
+            models_home=models_home,
+            models_home_source=models_home_source,
+            environ=environ,
+            home=home,
+        ),
     )
     backends = (
         _inspect_backend(
@@ -383,6 +396,14 @@ def collect_status(
             home=home,
             rocm_lib_dir=rocm_lib_dir,
         ),
+        _inspect_backend(
+            "audio.cpp",
+            ("audiocpp_cli",),
+            "zerog server audio install",
+            environ=environ,
+            home=home,
+            rocm_lib_dir=rocm_lib_dir,
+        ),
     )
 
     image_status = (
@@ -394,6 +415,11 @@ def collect_status(
         f"enabled (preset: {cfg.mesh3d.preset})"
         if cfg.mesh3d.enabled
         else f"disabled (preset: {cfg.mesh3d.preset})"
+    )
+    audio_status = (
+        f"enabled (preset: {cfg.audio.preset})"
+        if cfg.audio.enabled
+        else f"disabled (preset: {cfg.audio.preset})"
     )
 
     return ZerogStatus(
@@ -409,6 +435,7 @@ def collect_status(
         search_status=_describe_search(search_provider, cfg),
         image_status=image_status,
         mesh3d_status=mesh3d_status,
+        audio_status=audio_status,
     )
 
 
@@ -490,6 +517,7 @@ def format_status(status: ZerogStatus) -> str:
             f"  search: {status.search_status}",
             f"  image: {status.image_status}",
             f"  mesh3d: {status.mesh3d_status}",
+            f"  audio: {status.audio_status}",
         ]
     )
     return "\n".join(lines)

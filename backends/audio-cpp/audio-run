@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+
+# audio-run: Wrapper CLI for 0xShug0/audio.cpp (audiocpp_cli) using audio-models.ini presets
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
+source "$SCRIPT_DIR/utils.sh"
+
+DEFAULT_PRESET="voxcpm2"
+MODELS_DIR=""
+INI_PATH="${ZEROG_AUDIO_MODELS_INI:-$SCRIPT_DIR/audio-models.ini}"
+
+show_help() {
+    cat << 'EOF'
+Usage: audio-run --text <text> --output <path.wav> [OPTIONS]
+
+Run speech synthesis via audio.cpp (audiocpp_cli) using VoxCPM2 GGUF presets.
+
+Required Arguments:
+  --text, -t <text>              Text to synthesize.
+  --output, -o <path.wav>        Output WAV file path.
+
+Optional Arguments:
+  --preset, -p <name>            Preset section from audio-models.ini (default: voxcpm2).
+                                 Available: voxcpm2, voxcpm2-q8, voxcpm2-f16
+  --control, --voice <desc>      Voice design / style control description.
+                                 Prepended as (<desc>)<text> with no space after ')'.
+                                 Cannot be combined with --ref-text.
+  --ref-audio, -r <path.wav>     Reference voice WAV path for cloning.
+  --ref-text <text>              Transcript of reference WAV for continuation/ultimate cloning.
+                                 Requires --ref-audio; cannot be combined with --control.
+  --steps <int>                  Number of flow inference steps (overrides preset).
+  --cfg <float>                  Classifier-free guidance scale (overrides preset).
+  --backend <name>               Inference backend: vulkan, cpu, rocm, cuda (default: vulkan).
+  --dry-run                      Print the resolved audiocpp_cli command without running it.
+  --help, -h                     Show this help message.
+
+Environment:
+  ZEROG_AUDIO_MODELS_DIR         Override base directory for local audio models.
+  ZEROG_MODELS_HOME              If set, resolves models under $ZEROG_MODELS_HOME/audio
+                                 (falls back at runtime to ${XDG_DATA_HOME:-~/.local/share}/zerog/models/audio
+                                 if that directory already exists).
+  XDG_DATA_HOME                  Fallback data root (default: ~/.local/share/zerog/models/audio).
+  ZEROG_AUDIO_MODELS_INI         Override path to audio-models.ini.
+  ZEROG_AUDIO_BIN                Override path to audiocpp_cli executable.
+  ZEROG_AUDIO_MODEL              Override model GGUF path directly.
+  HF_TOKEN                       Optional Hugging Face token (used only if unauthenticated download fails).
+
+EOF
+}
+
+trim() {
+    local val="$1"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    printf '%s' "$val"
+}
+
+resolve_models_dir() {
+    local dry_run_mode="${1:-0}"
+    if [[ -n "${ZEROG_AUDIO_MODELS_DIR:-}" ]]; then
+        printf '%s' "$ZEROG_AUDIO_MODELS_DIR"
+        return 0
+    fi
+    local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local xdg_dir="${xdg_data%/}/zerog/models/audio"
+    if [[ -n "${ZEROG_MODELS_HOME:-}" ]]; then
+        local models_dir="${ZEROG_MODELS_HOME%/}/audio"
+        if [[ "$dry_run_mode" -eq 0 && ! -d "$models_dir" && -d "$xdg_dir" ]]; then
+            printf '%s' "$xdg_dir"
+            return 0
+        fi
+        printf '%s' "$models_dir"
+        return 0
+    fi
+    printf '%s' "$xdg_dir"
+}
+
+resolve_model_path() {
+    local raw="$1"
+    if [[ -z "$raw" ]]; then
+        return 0
+    fi
+    if [[ "$raw" == /* || "$raw" == ./* || "$raw" == ../* ]]; then
+        printf '%s' "$raw"
+    elif [[ "$raw" == "~/"* ]]; then
+        printf '%s' "$HOME/${raw#"~/"}"
+    else
+        printf '%s' "$MODELS_DIR/$raw"
+    fi
+}
+
+declare -A PRESET_CFG=()
+
+load_ini_preset() {
+    local ini_file="$1"
+    local target_preset="$2"
+
+    [[ -f "$ini_file" ]] || die "Preset configuration not found: $ini_file"
+
+    local current_section=""
+    local found_preset=0
+    local line=""
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%$'\r'}"
+        local trimmed
+        trimmed=$(trim "$line")
+        [[ -z "$trimmed" || "$trimmed" == \;* || "$trimmed" == \#* ]] && continue
+
+        if [[ "$trimmed" =~ ^\[(.*)\]$ ]]; then
+            current_section=$(trim "${BASH_REMATCH[1]}")
+            if [[ "$current_section" == "$target_preset" ]]; then
+                found_preset=1
+            fi
+            continue
+        fi
+
+        if [[ "$current_section" == "*" || "$current_section" == "$target_preset" ]]; then
+            if [[ "$trimmed" == *=* ]]; then
+                local key="${trimmed%%=*}"
+                local val="${trimmed#*=}"
+                key=$(trim "$key")
+                val=$(trim "$val")
+                PRESET_CFG["$key"]="$val"
+            fi
+        fi
+    done < "$ini_file"
+
+    if [[ "$found_preset" -eq 0 ]]; then
+        die "Preset '$target_preset' not found in $ini_file"
+    fi
+}
+
+find_audio_cli() {
+    if [[ -n "${ZEROG_AUDIO_BIN:-}" ]]; then
+        printf '%s' "$ZEROG_AUDIO_BIN"
+        return 0
+    fi
+    if command -v audiocpp_cli &> /dev/null; then
+        command -v audiocpp_cli
+        return 0
+    fi
+    if [[ -x "$HOME/.local/bin/audiocpp_cli" ]]; then
+        printf '%s' "$HOME/.local/bin/audiocpp_cli"
+        return 0
+    fi
+    return 1
+}
+
+validate_positive_int() {
+    local name="$1"
+    local val="$2"
+    if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
+        die "Invalid value for $name: '$val' (expected positive integer)"
+    fi
+}
+
+validate_nonneg_float() {
+    local name="$1"
+    local val="$2"
+    if [[ ! "$val" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+        die "Invalid value for $name: '$val' (expected non-negative number)"
+    fi
+}
+
+download_hf_file() {
+    local repo="$1"
+    local hf_file="$2"
+    local dest="$3"
+
+    check_dep "curl"
+
+    local url="https://huggingface.co/${repo}/resolve/main/${hf_file}"
+    local dest_dir
+    dest_dir=$(dirname "$dest")
+    mkdir -p "$dest_dir"
+
+    local partial="${dest}.part"
+    log_step "Downloading missing model file: ${repo}/${hf_file}"
+    log_info "Destination: $dest"
+
+    # Try unauthenticated first so an expired HF_TOKEN or $HF_HOME/token never breaks public downloads.
+    local rc=0
+    curl -fL -C - --retry 3 --retry-delay 2 -H "User-Agent: zerog-audio-run/0.1" -o "$partial" "$url" || rc=$?
+    if [[ "$rc" -ne 0 && -n "${HF_TOKEN:-}" ]]; then
+        log_warn "Unauthenticated download failed (exit $rc); retrying with HF_TOKEN..."
+        rc=0
+        curl -fL -C - --retry 3 --retry-delay 2 \
+            -H "User-Agent: zerog-audio-run/0.1" \
+            -H "Authorization: Bearer $HF_TOKEN" \
+            -o "$partial" "$url" || rc=$?
+    fi
+
+    if [[ "$rc" -ne 0 ]]; then
+        die "Failed to download model from $url (exit $rc). Partial file kept at $partial for resume."
+    fi
+
+    mv -f "$partial" "$dest"
+    log_success "Model downloaded: $dest"
+}
+
+main() {
+    local text=""
+    local output=""
+    local preset="$DEFAULT_PRESET"
+    local control=""
+    local ref_audio=""
+    local ref_text=""
+    local steps=""
+    local cfg=""
+    local backend_override=""
+    local dry_run=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --help|-h)
+                show_help
+                return 0
+                ;;
+            --text|-t)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                text="$2"
+                shift 2
+                ;;
+            --output|-o)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                output="$2"
+                shift 2
+                ;;
+            --preset|-p)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                preset="$2"
+                shift 2
+                ;;
+            --control|--voice)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                control="$2"
+                shift 2
+                ;;
+            --ref-audio|-r)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                ref_audio="$2"
+                shift 2
+                ;;
+            --ref-text)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                ref_text="$2"
+                shift 2
+                ;;
+            --steps)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                steps="$2"
+                shift 2
+                ;;
+            --cfg)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                cfg="$2"
+                shift 2
+                ;;
+            --backend)
+                [[ $# -ge 2 ]] || die "Missing value for $1"
+                backend_override="$2"
+                shift 2
+                ;;
+            --dry-run)
+                dry_run=1
+                shift
+                ;;
+            *)
+                die "Unknown argument: $1 (run 'audio-run --help' for usage)"
+                ;;
+        esac
+    done
+
+    [[ -n "$text" ]] || die "--text is required (run 'audio-run --help' for usage)"
+    [[ -n "$output" ]] || die "--output is required (run 'audio-run --help' for usage)"
+
+    local control_clean
+    control_clean=$(trim "$control")
+    if [[ -n "$control_clean" && -n "$ref_text" ]]; then
+        die "Cannot combine --control with --ref-text. Use --control for voice design or controllable cloning, or --ref-audio with --ref-text for continuation/ultimate cloning."
+    fi
+    if [[ -n "$ref_text" && -z "$ref_audio" ]]; then
+        die "--ref-text requires --ref-audio."
+    fi
+
+    MODELS_DIR=$(resolve_models_dir "$dry_run")
+    load_ini_preset "$INI_PATH" "$preset"
+
+    local eff_family="${PRESET_CFG[family]:-voxcpm2}"
+    local eff_task="${PRESET_CFG[task]:-tts}"
+    local eff_backend="${backend_override:-${PRESET_CFG[backend]:-vulkan}}"
+    eff_backend=$(printf '%s' "$eff_backend" | tr '[:upper:]' '[:lower:]')
+    case "$eff_backend" in
+        vulkan|cpu|rocm|cuda) ;;
+        *)
+            die "Invalid value for --backend: '$eff_backend' (expected vulkan, cpu, rocm, or cuda)"
+            ;;
+    esac
+
+    local eff_steps="${steps:-${PRESET_CFG[steps]:-}}"
+    local eff_cfg="${cfg:-${PRESET_CFG[cfg]:-}}"
+    if [[ -n "$eff_steps" ]]; then
+        validate_positive_int "--steps" "$eff_steps"
+    fi
+    if [[ -n "$eff_cfg" ]]; then
+        validate_nonneg_float "--cfg" "$eff_cfg"
+    fi
+
+    local raw_model="${ZEROG_AUDIO_MODEL:-${PRESET_CFG[model]:-}}"
+    local model_path
+    model_path=$(resolve_model_path "$raw_model")
+    if [[ -z "$model_path" ]]; then
+        die "Preset '$preset' in $INI_PATH does not define a model path."
+    fi
+
+    local hf_repo="${PRESET_CFG[hf-repo]:-}"
+    local hf_file="${PRESET_CFG[hf-file]:-}"
+
+    # VoxCPM2 requires NO space after ')' when prepending voice design / style control.
+    local final_text="$text"
+    if [[ -n "$control_clean" ]]; then
+        final_text="(${control_clean})${text}"
+    fi
+
+    local audio_bin=""
+    if audio_bin=$(find_audio_cli); then
+        :
+    elif [[ "$dry_run" -eq 1 ]]; then
+        audio_bin="audiocpp_cli"
+    else
+        die "audiocpp_cli not found in PATH or ~/.local/bin. Run 'zerog server audio install' or '$SCRIPT_DIR/audio-installer'."
+    fi
+
+    if [[ "$dry_run" -eq 0 ]]; then
+        if [[ -n "$ref_audio" && ! -f "$ref_audio" ]]; then
+            die "Reference audio file not found: $ref_audio"
+        fi
+        if [[ ! -f "$model_path" ]]; then
+            if [[ -z "${ZEROG_AUDIO_MODEL:-}" && -n "$hf_repo" && -n "$hf_file" ]]; then
+                download_hf_file "$hf_repo" "$hf_file" "$model_path"
+            else
+                die "Model file not found: $model_path"
+            fi
+        fi
+    fi
+
+    local cmd=(
+        "$audio_bin"
+        --task "$eff_task"
+        --family "$eff_family"
+        --model "$model_path"
+        --backend "$eff_backend"
+        --text "$final_text"
+    )
+
+    if [[ -n "$ref_audio" ]]; then
+        cmd+=(--voice-ref "$ref_audio")
+    fi
+    if [[ -n "$ref_text" ]]; then
+        cmd+=(--reference-text "$ref_text")
+        if [[ "$eff_family" == "voxcpm2" ]]; then
+            cmd+=(--request-option ultimate_clone=true)
+        fi
+    fi
+    if [[ -n "$eff_steps" ]]; then
+        cmd+=(--num-inference-steps "$eff_steps")
+    fi
+    if [[ -n "$eff_cfg" ]]; then
+        cmd+=(--guidance-scale "$eff_cfg")
+    fi
+
+    cmd+=(--out "$output" --metrics)
+
+    if [[ "$dry_run" -eq 1 ]]; then
+        printf '%q ' "${cmd[@]}"
+        printf '\n'
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$output")"
+    exec "${cmd[@]}"
+}
+
+main "$@"

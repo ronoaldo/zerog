@@ -1,4 +1,4 @@
-"""On-demand local image and 3D mesh generation with automatic llama.cpp VRAM unloading."""
+"""On-demand local image, 3D mesh, and audio generation with automatic llama.cpp VRAM unloading."""
 
 from __future__ import annotations
 
@@ -390,6 +390,157 @@ def run_3d_generation(
     )
 
 
+def _format_voxcpm_text(text: str, control: str | None) -> str:
+    """Prepend a VoxCPM2 control/voice tag directly to text with no space after ')'."""
+    cleaned = control.strip() if control is not None else ""
+    if not cleaned:
+        return text
+    return f"({cleaned}){text}"
+
+
+def run_audio_generation(
+    text: str,
+    output_path: Path,
+    *,
+    preset: str = "voxcpm2",
+    control: str | None = None,
+    ref_audio: Path | None = None,
+    ref_text: str | None = None,
+    steps: int | None = None,
+    cfg: float | None = None,
+    base_url: str | None = None,
+    auto_unload_llm: bool = True,
+    binary: str | None = None,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> MediaResult:
+    """Generate speech audio (.wav) via ``audio-run`` (or ``audiocpp_cli`` fallback).
+
+    Supports VoxCPM2 plain TTS, Voice Design (``control``), Controllable Voice
+    Cloning (``ref_audio`` + ``control``), and Continuation/Ultimate Voice Cloning
+    (``ref_audio`` + ``ref_text``). Optionally unloads active LLM models from
+    ``base_url`` before launching Vulkan inference.
+    """
+    if not text or not text.strip():
+        return MediaResult(
+            ok=False,
+            output_path=None,
+            duration_s=0.0,
+            unloaded_models=(),
+            command=(),
+            message="Text to synthesize must not be empty.",
+        )
+
+    control_clean = control.strip() if control is not None else ""
+    ref_text_clean = ref_text.strip() if ref_text is not None else ""
+    if control_clean and ref_text_clean:
+        return MediaResult(
+            ok=False,
+            output_path=None,
+            duration_s=0.0,
+            unloaded_models=(),
+            command=(),
+            message=(
+                "Cannot combine control/voice description with ref_text. "
+                "Use control for Voice Design or Controllable Voice Cloning, "
+                "or ref_text with ref_audio for Continuation Voice Cloning."
+            ),
+        )
+    if ref_text_clean and ref_audio is None:
+        return MediaResult(
+            ok=False,
+            output_path=None,
+            duration_s=0.0,
+            unloaded_models=(),
+            command=(),
+            message="ref_text requires ref_audio for Continuation Voice Cloning.",
+        )
+
+    unloaded = _maybe_unload_vram(base_url, auto_unload_llm)
+    resolved = _resolve_executable(
+        binary,
+        backend_name="audio-cpp",
+        wrapper_name="audio-run",
+        cli_fallback="audiocpp_cli",
+        cwd=cwd,
+    )
+    if resolved is None:
+        return MediaResult(
+            ok=False,
+            output_path=None,
+            duration_s=0.0,
+            unloaded_models=unloaded,
+            command=(),
+            message=(
+                "Audio generation backend not found (`audio-run` / `audiocpp_cli`). "
+                "Install it with `zerog server audio install`."
+            ),
+        )
+
+    exe_path, is_wrapper = resolved
+    out = Path(output_path)
+
+    if is_wrapper:
+        command = [
+            exe_path,
+            "--text",
+            text,
+            "--output",
+            str(out),
+            "--preset",
+            preset,
+        ]
+        if control_clean:
+            command.extend(["--control", control_clean])
+        if ref_audio is not None:
+            command.extend(["--ref-audio", str(ref_audio)])
+        if ref_text_clean:
+            command.extend(["--ref-text", ref_text_clean])
+        if steps is not None:
+            command.extend(["--steps", str(steps)])
+        if cfg is not None:
+            command.extend(["--cfg", str(cfg)])
+    else:
+        formatted_text = _format_voxcpm_text(text, control_clean or None)
+        command = [
+            exe_path,
+            "--task",
+            "tts",
+            "--family",
+            "voxcpm2",
+            "--backend",
+            "vulkan",
+            "--text",
+            formatted_text,
+            "--out",
+            str(out),
+        ]
+        if ref_audio is not None:
+            command.extend(["--voice-ref", str(ref_audio)])
+        if ref_text_clean:
+            command.extend(
+                [
+                    "--reference-text",
+                    ref_text_clean,
+                    "--request-option",
+                    "ultimate_clone=true",
+                ]
+            )
+        if steps is not None:
+            command.extend(["--num-inference-steps", str(steps)])
+        if cfg is not None:
+            command.extend(["--guidance-scale", str(cfg)])
+
+    return _execute_media_command(
+        command,
+        output_path=out,
+        unloaded=unloaded,
+        install_hint="zerog server audio install",
+        cwd=cwd,
+        env=env,
+    )
+
+
 def _resolve_tool_output_path(
     output_path: str | None,
     *,
@@ -541,3 +692,69 @@ def make_generate_3d_tool(
         return _format_tool_report("3D generation", result)
 
     return generate_3d
+
+
+def make_generate_audio_tool(
+    *,
+    output_dir: Path | None = None,
+    default_preset: str = "voxcpm2",
+    default_steps: int | None = None,
+    default_cfg: float | None = None,
+    base_url: str | None = None,
+    auto_unload_llm: bool = True,
+    binary: str | None = None,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Callable[..., str]:
+    """Build a ``generate_audio`` agent tool bound to workspace output and VRAM settings."""
+    resolved_dir = output_dir or ((cwd or Path.cwd()) / "assets" / "generated")
+
+    def generate_audio(
+        text: str,
+        preset: str = default_preset,
+        control: str | None = None,
+        ref_audio: str | None = None,
+        ref_text: str | None = None,
+        steps: int | None = None,
+        cfg: float | None = None,
+        output_path: str | None = None,
+    ) -> str:
+        """Generate speech audio (.wav) locally using audio.cpp (VoxCPM2).
+
+        Args:
+            text: Text to synthesize into speech.
+            preset: Preset name from audio-models.ini ('voxcpm2', 'voxcpm2-q8', 'voxcpm2-f16').
+            control: Optional voice design or style control description (prepended as
+                '(<control>)<text>' with no space). Cannot be combined with ref_text.
+            ref_audio: Optional reference WAV path for voice cloning.
+            ref_text: Optional exact transcript of ref_audio for continuation voice cloning.
+                Cannot be combined with control.
+            steps: Optional override for inference steps.
+            cfg: Optional override for guidance scale (CFG).
+            output_path: Optional output WAV path; defaults to assets/generated/.
+        """
+        target = _resolve_tool_output_path(
+            output_path,
+            output_dir=resolved_dir,
+            prefix="audio",
+            ext="wav",
+            cwd=cwd,
+        )
+        result = run_audio_generation(
+            text,
+            target,
+            preset=preset,
+            control=control,
+            ref_audio=Path(ref_audio) if ref_audio else None,
+            ref_text=ref_text,
+            steps=steps if steps is not None else default_steps,
+            cfg=cfg if cfg is not None else default_cfg,
+            base_url=base_url,
+            auto_unload_llm=auto_unload_llm,
+            binary=binary,
+            cwd=cwd,
+            env=env,
+        )
+        return _format_tool_report("Audio generation", result)
+
+    return generate_audio

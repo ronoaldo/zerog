@@ -12,9 +12,11 @@ import unittest
 from unittest.mock import patch
 
 from zerog.config import (
+    DEFAULT_AUDIO_PRESET,
     DEFAULT_IMAGE_PRESET,
     DEFAULT_MEDIA_OUTPUT_DIR,
     DEFAULT_MESH3D_PRESET,
+    AudioConfig,
     DefaultsConfig,
     ImageBackendConfig,
     Mesh3DBackendConfig,
@@ -84,6 +86,18 @@ class TestDataclasses(unittest.TestCase):
                 binary=None,
             ),
         )
+        self.assertEqual(
+            cfg.audio,
+            AudioConfig(
+                enabled=True,
+                preset=DEFAULT_AUDIO_PRESET,
+                steps=None,
+                cfg=None,
+                auto_unload_llm=True,
+                binary=None,
+                output_dir=None,
+            ),
+        )
         self.assertEqual(cfg.warnings, ())
 
         for instance, attr, val in (
@@ -93,6 +107,7 @@ class TestDataclasses(unittest.TestCase):
             (cfg.defaults, "model", "m"),
             (cfg.image, "enabled", False),
             (cfg.mesh3d, "preset", "trellis2-fast"),
+            (cfg.audio, "preset", "voxcpm2-f16"),
         ):
             with self.assertRaises(FrozenInstanceError):
                 setattr(instance, attr, val)
@@ -109,6 +124,10 @@ class TestLoadConfig(unittest.TestCase):
             self.assertIsNone(cfg.search.provider)
             self.assertEqual(cfg.image.preset, "qwen-image-2.1")
             self.assertEqual(cfg.mesh3d.preset, "trellis2-balanced")
+            self.assertEqual(cfg.audio.preset, "voxcpm2")
+            self.assertTrue(cfg.audio.enabled)
+            self.assertIsNone(cfg.audio.steps)
+            self.assertIsNone(cfg.audio.cfg)
 
     def test_load_full_config_and_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,6 +166,15 @@ preset = "trellis2-hq"
 output_dir = "out/meshes"
 auto_unload_llm = true
 binary = "/usr/local/bin/trellis-cli"
+
+[audio]
+enabled = false
+preset = "voxcpm2-f16"
+steps = 16
+cfg = 2.5
+output_dir = "out/audio"
+auto_unload_llm = false
+binary = "/usr/local/bin/audiocpp_cli"
 """,
                 encoding="utf-8",
             )
@@ -177,6 +205,13 @@ binary = "/usr/local/bin/trellis-cli"
             self.assertEqual(cfg.mesh3d.output_dir, "out/meshes")
             self.assertTrue(cfg.mesh3d.auto_unload_llm)
             self.assertEqual(cfg.mesh3d.binary, "/usr/local/bin/trellis-cli")
+            self.assertFalse(cfg.audio.enabled)
+            self.assertEqual(cfg.audio.preset, "voxcpm2-f16")
+            self.assertEqual(cfg.audio.steps, 16)
+            self.assertEqual(cfg.audio.cfg, 2.5)
+            self.assertEqual(cfg.audio.output_dir, "out/audio")
+            self.assertFalse(cfg.audio.auto_unload_llm)
+            self.assertEqual(cfg.audio.binary, "/usr/local/bin/audiocpp_cli")
 
             if os.name == "posix":
                 os.chmod(cfg_path, 0o644)
@@ -208,6 +243,18 @@ binary = "/usr/local/bin/trellis-cli"
             os.chmod(bad_section, 0o600)
             with self.assertRaises(ValueError):
                 load_config(bad_section)
+
+            for bad_audio in (
+                "[audio]\nsteps = true\n",
+                '[audio]\nsteps = "10"\n',
+                '[audio]\ncfg = "high"\n',
+                "[audio]\ncfg = false\n",
+            ):
+                bad_audio_path = Path(tmp) / "bad_audio.toml"
+                bad_audio_path.write_text(bad_audio, encoding="utf-8")
+                os.chmod(bad_audio_path, 0o600)
+                with self.assertRaises(ValueError):
+                    load_config(bad_audio_path)
 
             with self.assertRaises(ValueError):
                 load_config(Path(tmp))
@@ -295,9 +342,12 @@ class TestInitAndFormatting(unittest.TestCase):
             init_config_file(target, force=True)
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
-            self.assertIn("[search]", target.read_text(encoding="utf-8"))
-            self.assertIn("hf_home", target.read_text(encoding="utf-8"))
-            self.assertIn("models_home", target.read_text(encoding="utf-8"))
+            content = target.read_text(encoding="utf-8")
+            self.assertIn("[search]", content)
+            self.assertIn("hf_home", content)
+            self.assertIn("models_home", content)
+            self.assertIn("[audio]", content)
+            self.assertIn("voxcpm2", content)
 
     def test_mask_secret_and_format_summary(self) -> None:
         self.assertEqual(mask_secret(None), "(not set)")
@@ -320,6 +370,13 @@ class TestInitAndFormatting(unittest.TestCase):
                 hf_home="/data/hf",
                 models_home="/data/zerog-models",
             ),
+            audio=AudioConfig(
+                enabled=True,
+                preset="voxcpm2-f16",
+                steps=12,
+                cfg=2.2,
+                output_dir="out/audio",
+            ),
             warnings=("Config file has permissive mode 0o644",),
         )
         with patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_envsecret9876"}, clear=True):
@@ -335,6 +392,11 @@ class TestInitAndFormatting(unittest.TestCase):
         self.assertIn("google-gemma-4-26b-a4b [config.toml]", summary)
         self.assertIn("hf_home: /data/hf [config.toml]", summary)
         self.assertIn("models_home: /data/zerog-models [config.toml]", summary)
+        self.assertIn("[audio]", summary)
+        self.assertIn("preset: voxcpm2-f16 [config.toml]", summary)
+        self.assertIn("steps: 12 [config.toml]", summary)
+        self.assertIn("cfg: 2.2 [config.toml]", summary)
+        self.assertIn("output_dir: out/audio [config.toml]", summary)
         self.assertNotIn("sk-secretbrave1234", summary)
         self.assertNotIn("hf_1234567890wxyz", summary)
         self.assertNotIn("ghp_envsecret9876", summary)

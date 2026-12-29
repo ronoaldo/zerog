@@ -14,6 +14,7 @@ _T = TypeVar("_T")
 
 DEFAULT_IMAGE_PRESET = "qwen-image-2.1"
 DEFAULT_MESH3D_PRESET = "trellis2-balanced"
+DEFAULT_AUDIO_PRESET = "voxcpm2"
 DEFAULT_MEDIA_OUTPUT_DIR = "assets/generated"
 
 _STARTER_CONFIG_TEMPLATE = """\
@@ -50,6 +51,15 @@ _STARTER_CONFIG_TEMPLATE = """\
 [mesh3d]
 # enabled = true
 # preset = "trellis2-balanced" # "trellis2-fast", "trellis2-balanced", "trellis2-hq"
+# output_dir = "assets/generated"
+# auto_unload_llm = true
+# binary = ""
+
+[audio]
+# enabled = true
+# preset = "voxcpm2"          # "voxcpm2", "voxcpm2-q8", "voxcpm2-f16"
+# steps = 10                  # optional inference step override
+# cfg = 2.0                   # optional guidance scale override
 # output_dir = "assets/generated"
 # auto_unload_llm = true
 # binary = ""
@@ -110,6 +120,19 @@ class Mesh3DBackendConfig:
 
 
 @dataclass(frozen=True)
+class AudioConfig:
+    """On-demand audio/TTS generation backend settings."""
+
+    enabled: bool = True
+    preset: str = DEFAULT_AUDIO_PRESET
+    steps: int | None = None
+    cfg: float | None = None
+    auto_unload_llm: bool = True
+    binary: str | None = None
+    output_dir: str | None = None
+
+
+@dataclass(frozen=True)
 class ZerogConfig:
     """Loaded zerog configuration along with path metadata and permission warnings."""
 
@@ -120,6 +143,7 @@ class ZerogConfig:
     defaults: DefaultsConfig = field(default_factory=DefaultsConfig)
     image: ImageBackendConfig = field(default_factory=ImageBackendConfig)
     mesh3d: Mesh3DBackendConfig = field(default_factory=Mesh3DBackendConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
     warnings: tuple[str, ...] = ()
 
 
@@ -190,6 +214,37 @@ def _req_bool(table: Mapping[str, Any], section: str, key: str, default: bool) -
     return val
 
 
+def _opt_int(table: Mapping[str, Any], section: str, key: str) -> int | None:
+    if key not in table or table[key] is None:
+        return None
+    val = table[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Invalid type for {section}.{key}: expected integer.")
+    return val
+
+
+def _opt_float(table: Mapping[str, Any], section: str, key: str) -> float | None:
+    if key not in table or table[key] is None:
+        return None
+    val = table[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Invalid type for {section}.{key}: expected number.")
+    return float(val)
+
+
+def _parse_audio_backend(raw: Mapping[str, Any]) -> AudioConfig:
+    table = _get_table(raw, "audio", ("backends", "audio"))
+    return AudioConfig(
+        enabled=_req_bool(table, "audio", "enabled", True),
+        preset=_req_str(table, "audio", "preset", DEFAULT_AUDIO_PRESET),
+        steps=_opt_int(table, "audio", "steps"),
+        cfg=_opt_float(table, "audio", "cfg"),
+        auto_unload_llm=_req_bool(table, "audio", "auto_unload_llm", True),
+        binary=_opt_str(table, "audio", "binary"),
+        output_dir=_opt_str(table, "audio", "output_dir"),
+    )
+
+
 def _parse_media_backend(
     raw: Mapping[str, Any],
     section: str,
@@ -254,6 +309,7 @@ def load_config(path: Path | None = None) -> ZerogConfig:
         ),
         image=_parse_media_backend(raw, "image", ImageBackendConfig, DEFAULT_IMAGE_PRESET),
         mesh3d=_parse_media_backend(raw, "mesh3d", Mesh3DBackendConfig, DEFAULT_MESH3D_PRESET),
+        audio=_parse_audio_backend(raw),
         warnings=tuple(warnings),
     )
 
@@ -485,6 +541,14 @@ def format_config_summary(
             _format_entry("output_dir", (), cfg.mesh3d.output_dir, DEFAULT_MEDIA_OUTPUT_DIR, has_config=has_config, environ=environ),
             _format_entry("auto_unload_llm", (), cfg.mesh3d.auto_unload_llm, True, has_config=has_config, environ=environ),
             _format_entry("binary", (), cfg.mesh3d.binary, has_config=has_config, environ=environ),
+            "[audio]",
+            _format_entry("enabled", (), cfg.audio.enabled, True, has_config=has_config, environ=environ),
+            _format_entry("preset", (), cfg.audio.preset, DEFAULT_AUDIO_PRESET, has_config=has_config, environ=environ),
+            _format_entry("steps", (), cfg.audio.steps, has_config=has_config, environ=environ),
+            _format_entry("cfg", (), cfg.audio.cfg, has_config=has_config, environ=environ),
+            _format_entry("output_dir", (), cfg.audio.output_dir, DEFAULT_MEDIA_OUTPUT_DIR, has_config=has_config, environ=environ),
+            _format_entry("auto_unload_llm", (), cfg.audio.auto_unload_llm, True, has_config=has_config, environ=environ),
+            _format_entry("binary", (), cfg.audio.binary, has_config=has_config, environ=environ),
         ]
     )
     return "\n".join(lines)

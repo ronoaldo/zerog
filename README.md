@@ -1,6 +1,6 @@
 # zerog
 
-`zerog` is a terminal coding agent built on the `google-antigravity` SDK for running open models locally on Linux. It talks to `llama.cpp` (or Ollama, LM Studio, or local `.litertlm` checkpoints via LiteRT-LM) and includes optional on-demand image and 3D asset generation.
+`zerog` is a terminal coding agent built on the `google-antigravity` SDK for running open models locally on Linux. It talks to `llama.cpp` (or Ollama, LM Studio, or local `.litertlm` checkpoints via LiteRT-LM) and includes optional on-demand image, 3D asset, and speech/audio generation.
 
 I built it for my own daily workflow on a 16 GB Vulkan GPU (AMD/NVIDIA/Intel). Instead of juggling Conda environments, PyTorch wheels, or keeping heavy inference servers permanently parked in VRAM, `zerog` stays pure Python stdlib on top of `google-antigravity` and delegates inference to standalone C++/GGML Vulkan binaries.
 
@@ -110,9 +110,28 @@ Presets in [`backends/trellis-cpp/trellis-presets.ini`](backends/trellis-cpp/tre
 
 Weights follow the same lookup order: `$ZEROG_TRELLIS_MODELS_DIR`, then `$ZEROG_MODELS_HOME/trellis` (falling back at runtime to `${XDG_DATA_HOME:-~/.local/share}/zerog/models/trellis` if that directory already exists), and otherwise `${XDG_DATA_HOME:-~/.local/share}/zerog/models/trellis`.
 
+### `audio.cpp` (speech / VoxCPM2 TTS & voice cloning)
+
+Installs Vulkan `audiocpp_cli` (and `audiocpp_server` when present in the release) from `0xShug0/audio.cpp` into `~/.local/share/audio.cpp/<tag>/`:
+
+```bash
+zerog server audio install              # latest Vulkan release
+zerog server audio install --check-only
+zerog server audio install --list
+zerog server audio install --use <tag>
+zerog server audio install --remove <tag>
+```
+
+Presets in [`backends/audio-cpp/audio-models.ini`](backends/audio-cpp/audio-models.ini) configure **VoxCPM2** GGUF models from `audio-cpp/audio.cpp-gguf`:
+- `voxcpm2` (default): `voxcpm2-q8_0.gguf` (Q8_0, ~2.95 GB) for fast 16 GB VRAM Vulkan inference.
+- `voxcpm2-q8`: Explicit alias for the Q8_0 GGUF preset.
+- `voxcpm2-f16`: Full-precision `voxcpm2-bf16.gguf` preset (BF16, ~4.77 GB; upstream ships `q8_0`, `bf16`, and `orig`).
+
+Model files follow the same lookup order: `$ZEROG_AUDIO_MODELS_DIR`, then `$ZEROG_MODELS_HOME/audio` (falling back at runtime to `${XDG_DATA_HOME:-~/.local/share}/zerog/models/audio` if that directory already exists), and otherwise `${XDG_DATA_HOME:-~/.local/share}/zerog/models/audio`.
+
 ### Automatic Token & Path Forwarding
 
-If you store `github_token` or `hf_token` under `[tokens]`—or `hf_home` / `models_home` under `[defaults]`—in `config.toml`, `zerog` forwards `GITHUB_TOKEN`, `HF_TOKEN`, `HF_HOME` (for Hugging Face Hub / `llama.cpp`), and `ZEROG_MODELS_HOME` (for local `sd` and `trellis` models) to backend scripts automatically (without overwriting values already exported in your shell). That keeps GitHub release checks from hitting anonymous rate limits, lets `llama-server` pull gated Hugging Face models, and keeps model directories on a shared disk without re-exporting variables in every terminal.
+If you store `github_token` or `hf_token` under `[tokens]`—or `hf_home` / `models_home` under `[defaults]`—in `config.toml`, `zerog` forwards `GITHUB_TOKEN`, `HF_TOKEN`, `HF_HOME` (for Hugging Face Hub / `llama.cpp`), and `ZEROG_MODELS_HOME` (for local `sd`, `trellis`, and `audio` models) to backend scripts automatically (without overwriting values already exported in your shell). That keeps GitHub release checks from hitting anonymous rate limits, lets `llama-server` pull gated Hugging Face models, and keeps model directories on a shared disk without re-exporting variables in every terminal.
 
 ## Configuration
 
@@ -160,15 +179,23 @@ enabled = true
 preset = "trellis2-balanced"
 output_dir = "assets/generated"
 auto_unload_llm = true
+
+[audio]
+enabled = true
+preset = "voxcpm2"
+# steps = 10
+# cfg = 2.0
+output_dir = "assets/generated"
+auto_unload_llm = true
 ```
 
 Web search (`search_web` paired with `read_url_content`) requires no extra packages and auto-detects credentials from either env vars or `[search]`: Brave (`BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`), Exa (`EXA_API_KEY`), Tavily (`TAVILY_API_KEY`), or a self-hosted SearXNG instance (`ZEROG_SEARXNG_URL` / `SEARXNG_URL`). Use `--search-provider` to force one or disable it with `none`.
 
-## Generating Images and 3D Assets
+## Generating Images, 3D Assets, and Speech Audio
 
-On a 16 GB GPU, you cannot keep a 26B coding model, a diffusion model, and a TRELLIS.2 pipeline in VRAM at the same time. Rather than leaving image and 3D daemons resident in memory, `zerog` invokes `sd-cli` and `trellis-cli` on demand and lets them exit as soon as the file is written.
+On a 16 GB GPU, you cannot keep a 26B coding model, a diffusion model, a TRELLIS.2 pipeline, and a TTS model in VRAM at the same time. Rather than leaving image, 3D, and audio daemons resident in memory, `zerog` invokes `sd-cli`, `trellis-cli`, and `audiocpp_cli` on demand and lets them exit as soon as the file is written.
 
-Before launching either binary, `zerog` checks `GET /v1/models` on `llama-server` and sends `POST /models/unload` for any loaded model. Once the image or `.glb` finishes, `llama-server` loads your LLM back automatically on the next prompt. If you run on a multi-GPU setup or a separate host, pass `--no-unload` (or set `auto_unload_llm = false` in `config.toml`) to skip unloading.
+Before launching any of those binaries, `zerog` checks `GET /v1/models` on `llama-server` and sends `POST /models/unload` for any loaded model. Once generation finishes, `llama-server` loads your LLM back automatically on the next prompt. If you run on a multi-GPU setup or a separate host, pass `--no-unload` / `--no-unload-llm` (or set `auto_unload_llm = false` in `config.toml`) to skip unloading.
 
 ### From the CLI
 
@@ -188,11 +215,31 @@ zerog 3d goblin.png -o goblin.glb
 # Fast geometry preview or higher-detail mesh
 zerog 3d goblin.png --preset trellis2-fast --no-pbr -o goblin_proxy.glb
 zerog 3d goblin.png --preset trellis2-hq --faces 200000 -o goblin_hq.glb
+
+# Plain TTS with VoxCPM2
+zerog audio "Olá aventureiro! Seja bem-vindo ao nosso reino." -o greeting.wav
+
+# Voice Design (prepends '(<control>)<text>' with no space after ')')
+zerog audio "Olá aventureiro! Seja bem-vindo ao nosso reino." \
+  --control "Middle-aged male fantasy RPG guard, warm deep voice, calm unhurried pace" \
+  -o guard.wav
+
+# Controllable Voice Cloning (reference audio + style control)
+zerog audio "Olá aventureiro! Seja bem-vindo ao nosso reino." \
+  --ref-audio guard.wav \
+  --control "warm, calm, welcoming voice" \
+  -o guard_clone.wav
+
+# Continuation / Ultimate Voice Cloning (reference audio + exact transcript; cannot combine with --control)
+zerog audio "A taverna fica logo após a ponte de pedra." \
+  --ref-audio guard.wav \
+  --ref-text "Olá aventureiro! Seja bem-vindo ao nosso reino." \
+  -o guard_cont.wav
 ```
 
 ### Inside an agent session
 
-When `[image]` and `[mesh3d]` are enabled, `zerog` exposes `generate_image` and `generate_3d` as agent tools saving into `assets/generated/`. You can ask the agent to generate assets directly as part of a coding task:
+When `[image]`, `[mesh3d]`, and `[audio]` are enabled, `zerog` exposes `generate_image`, `generate_3d`, and `generate_audio` as agent tools saving into `assets/generated/`. You can ask the agent to generate assets directly as part of a coding task:
 
 ```text
 zerog> Generate a clean studio render of a weathered brass compass on a white background,
