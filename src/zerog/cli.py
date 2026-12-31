@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -232,8 +233,8 @@ def build_parser() -> argparse.ArgumentParser:
     image_parser.add_argument("prompt", help="Text prompt describing the image to generate.")
     image_parser.add_argument("-o", "--output", type=Path, default=None, help="Output PNG path.")
     image_parser.add_argument("--preset", default=None, help="Preset from sd-models.ini.")
-    image_parser.add_argument("--width", type=int, default=1024, help="Image width in pixels.")
-    image_parser.add_argument("--height", type=int, default=1024, help="Image height in pixels.")
+    image_parser.add_argument("--width", type=int, default=512, help="Image width in pixels (default: 512).")
+    image_parser.add_argument("--height", type=int, default=512, help="Image height in pixels (default: 512).")
     image_parser.add_argument("--steps", type=int, default=None, help="Inference step count.")
     image_parser.add_argument("--init-img", type=Path, default=None, help="Input image for editing.")
     image_parser.add_argument(
@@ -302,6 +303,34 @@ def build_parser() -> argparse.ArgumentParser:
         "--binary",
         default=None,
         help="Override audio-run or audiocpp_cli executable path.",
+    )
+
+    web_parser = subparsers.add_parser(
+        "web",
+        help="Start the slim local Web UI (threads, streaming chat, stats, and status).",
+    )
+    web_parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host interface to bind (default: 127.0.0.1).",
+    )
+    web_parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="TCP port to listen on (default: 8080).",
+    )
+    web_parser.add_argument(
+        "--open",
+        dest="web_open",
+        action="store_true",
+        help="Open the Web UI URL in your default browser on startup.",
+    )
+    web_parser.add_argument(
+        "--token",
+        dest="web_token",
+        default=None,
+        help="Optional access token required to view and call the Web UI API.",
     )
 
     return parser
@@ -633,6 +662,34 @@ def main(argv: list[str] | None = None) -> int:
         default_model=str(default_model) if default_model else None,
     )
     session_store = SessionStore()
+
+    if args.subcommand == "web":
+        from zerog.web import serve_web
+        from zerog.web_runtime import WebSessionManager
+
+        web_options = options
+        if web_options.conversation_id is None and web_options.continue_last:
+            last_id = session_store.get_last_conversation_id(workspaces[0])
+            if last_id:
+                web_options = replace(
+                    options,
+                    continue_last=False,
+                    conversation_id=last_id,
+                )
+        manager = WebSessionManager(web_options, session_store)
+        try:
+            return serve_web(
+                manager=manager,
+                config=cfg,
+                search_provider_name=search_provider_name,
+                host=args.host,
+                port=args.port,
+                open_browser=args.web_open,
+                token=args.web_token,
+            )
+        except OSError as exc:
+            print(f"Web UI server error: {exc}", file=sys.stderr)
+            return 1
 
     try:
         if args.print_prompt is not None:

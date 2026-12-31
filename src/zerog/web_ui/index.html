@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>zerog — Local Web UI</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/brand/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="16x16" href="/static/brand/favicon-16.png" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Sidebar: Thread History -->
+    <aside id="sidebar" class="sidebar" aria-label="Threads">
+      <div class="sidebar-header">
+        <a href="/" class="brand-link" title="zerog">
+          <img class="brand-logo brand-logo-dark" src="/static/brand/zerog-lockup-light.svg" alt="zerog" width="96" height="31" />
+          <img class="brand-logo brand-logo-light" src="/static/brand/zerog-lockup-dark.svg" alt="zerog" width="96" height="31" />
+        </a>
+        <button id="new-chat-btn" type="button" class="btn btn-primary btn-sm" title="Start a new conversation">
+          + New
+        </button>
+      </div>
+
+      <div class="sidebar-search">
+        <input
+          id="thread-search"
+          type="search"
+          class="input"
+          placeholder="Filter threads..."
+          aria-label="Filter threads"
+          autocomplete="off"
+        />
+      </div>
+
+      <div id="thread-list" class="thread-list" role="list" aria-label="Conversation history"></div>
+
+      <div class="sidebar-footer">
+        <div id="server-indicator" class="server-indicator" title="Backend status">
+          <span class="status-dot" data-state="unknown"></span>
+          <span id="server-indicator-text" class="truncate">Checking server...</span>
+        </div>
+        <button id="sidebar-stats-btn" type="button" class="btn btn-ghost btn-xs">Stats</button>
+      </div>
+    </aside>
+
+    <!-- Main Column -->
+    <div class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="toggle-sidebar-btn" type="button" class="icon-btn" title="Toggle threads sidebar" aria-label="Toggle threads sidebar">
+            ☰
+          </button>
+          <div class="thread-heading">
+            <span id="active-thread-title" class="thread-title truncate">New conversation</span>
+            <button id="rename-thread-btn" type="button" class="icon-btn icon-btn-sm" title="Rename thread" aria-label="Rename thread" hidden>
+              ✎
+            </button>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="model-picker">
+            <select id="model-select" class="select select-sm" aria-label="Active model"></select>
+          </div>
+          <button id="mode-pill" type="button" class="pill" title="Toggle tool permission mode (ask / auto)">
+            ask
+          </button>
+          <span id="topbar-metrics" class="topbar-metrics mono" title="Session metrics"></span>
+          <button id="toggle-stats-btn" type="button" class="btn btn-ghost btn-sm" aria-pressed="false">
+            Stats
+          </button>
+          <button id="toggle-status-btn" type="button" class="btn btn-ghost btn-sm" aria-pressed="false">
+            Status
+          </button>
+          <button id="theme-toggle-btn" type="button" class="icon-btn" title="Toggle light / dark theme" aria-label="Toggle theme">
+            ◐
+          </button>
+        </div>
+      </header>
+
+      <main id="chat-scroll" class="chat-scroll">
+        <div id="empty-state" class="empty-state">
+          <img class="empty-mark brand-logo-dark" src="/static/brand/zerog-mark-light.svg" alt="zerog mark" width="52" height="52" />
+          <img class="empty-mark brand-logo-light" src="/static/brand/zerog-mark-dark.svg" alt="zerog mark" width="52" height="52" />
+          <h1 class="empty-title">Local agent, zero weight</h1>
+          <p id="empty-subtitle" class="empty-subtitle">Connecting to local runtime...</p>
+          <div class="empty-actions">
+            <button id="empty-stats-btn" type="button" class="btn btn-outline btn-sm">View Stats</button>
+            <button id="empty-status-btn" type="button" class="btn btn-outline btn-sm">System Status</button>
+          </div>
+        </div>
+
+        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+        <div id="toast-bar" class="toast-bar" role="status" hidden></div>
+      </main>
+
+      <footer class="composer-wrap">
+        <div id="drop-overlay" class="drop-overlay" hidden>Drop images or PDFs to attach</div>
+        <div class="composer">
+          <div id="attachment-chips" class="attachment-chips" hidden></div>
+          <textarea
+            id="prompt-input"
+            class="composer-input"
+            rows="1"
+            placeholder="Message zerog... (Enter to send, Shift+Enter for newline)"
+            aria-label="Message prompt"
+          ></textarea>
+          <div class="composer-bar">
+            <div class="composer-controls">
+              <input id="file-input" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf" multiple hidden />
+              <button id="attach-btn" type="button" class="btn btn-ghost btn-xs" title="Attach image or PDF">
+                + Attach
+              </button>
+              <label class="toggle-chip" title="Stream model thoughts">
+                <input id="thoughts-toggle" type="checkbox" />
+                <span>Thoughts</span>
+              </label>
+              <span id="workspace-chip" class="workspace-chip mono truncate" title="Active workspace"></span>
+            </div>
+            <div class="composer-actions">
+              <button id="stop-btn" type="button" class="btn btn-danger btn-sm" hidden>Stop</button>
+              <button id="send-btn" type="button" class="btn btn-primary btn-sm">Send</button>
+            </div>
+          </div>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Right Drawer: Stats & System Status -->
+    <aside id="drawer" class="drawer" aria-label="Inspector" hidden>
+      <div class="drawer-header">
+        <div class="drawer-tabs" role="tablist">
+          <button id="tab-stats" type="button" class="tab-btn active" role="tab" aria-selected="true">Stats</button>
+          <button id="tab-status" type="button" class="tab-btn" role="tab" aria-selected="false">Status</button>
+        </div>
+        <div class="drawer-header-actions">
+          <button id="drawer-refresh-btn" type="button" class="icon-btn icon-btn-sm" title="Refresh" aria-label="Refresh">↻</button>
+          <button id="drawer-close-btn" type="button" class="icon-btn icon-btn-sm" title="Close drawer" aria-label="Close drawer">×</button>
+        </div>
+      </div>
+
+      <div id="drawer-stats" class="drawer-body" role="tabpanel"></div>
+      <div id="drawer-status" class="drawer-body" role="tabpanel" hidden></div>
+    </aside>
+  </div>
+</body>
+</html>

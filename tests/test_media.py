@@ -57,10 +57,16 @@ class TestSdBackendScripts(unittest.TestCase):
 
         self.assertEqual(parser["qwen-image-2.1"]["steps"], "20")
         self.assertEqual(parser["qwen-image-2.1"]["cfg-scale"], "6.0")
+        self.assertEqual(parser["qwen-image-2.1"]["width"], "512")
+        self.assertEqual(parser["qwen-image-2.1"]["height"], "512")
         self.assertEqual(parser["qwen-image-2.1"]["offload-to-cpu"], "true")
         self.assertIn("mmproj", parser["qwen-image-2.1-edit"])
+        self.assertEqual(parser["qwen-image-2.1-edit"]["width"], "512")
+        self.assertEqual(parser["qwen-image-2.1-edit"]["height"], "512")
         self.assertEqual(parser["z-image-turbo"]["steps"], "8")
+        self.assertEqual(parser["z-image-turbo"]["width"], "512")
         self.assertEqual(parser["flux-schnell"]["steps"], "4")
+        self.assertEqual(parser["flux-schnell"]["width"], "512")
 
     def test_scripts_executable_and_help(self) -> None:
         for script_name in ("sd-installer", "sd-run"):
@@ -90,6 +96,7 @@ class TestSdBackendScripts(unittest.TestCase):
         self.assertIn("--offload-to-cpu", res_default.stdout)
         self.assertIn("--steps 20", res_default.stdout)
         self.assertIn("--cfg-scale 6.0", res_default.stdout)
+        self.assertIn("-W 512 -H 512", res_default.stdout)
 
         res_edit = subprocess.run(
             [
@@ -488,6 +495,7 @@ class TestMediaModule(unittest.TestCase):
 
             self.assertEqual(img_tool.__name__, "generate_image")
             self.assertIn("Args:", img_tool.__doc__ or "")
+            self.assertIn("default 512", img_tool.__doc__ or "")
             self.assertEqual(mesh_tool.__name__, "generate_3d")
             self.assertIn("Args:", mesh_tool.__doc__ or "")
 
@@ -503,6 +511,8 @@ class TestMediaModule(unittest.TestCase):
                 report = img_tool("hero portrait", output_path="hero.png")
 
             self.assertEqual(mock_img.call_args.args[1], gen_dir / "hero.png")
+            self.assertEqual(mock_img.call_args.kwargs["width"], 512)
+            self.assertEqual(mock_img.call_args.kwargs["height"], 512)
             self.assertIn(str(gen_dir / "hero.png"), report)
             self.assertIn("3.45s", report)
             self.assertIn("gemma-4-26b", report)

@@ -148,7 +148,13 @@ def _build_media_instructions(
     return "\n".join(lines)
 
 
-def build_agent_config(options: RunOptions, session_store: SessionStore, *, interactive: bool) -> Any:
+def build_agent_config(
+    options: RunOptions,
+    session_store: SessionStore,
+    *,
+    interactive: bool,
+    approver: Any = None,
+) -> Any:
     """Construct LocalOpenAIAgentConfig or LiteRTAgentConfig for the session."""
     from google.antigravity import LiteRTAgentConfig, LocalOpenAIAgentConfig, types
 
@@ -232,7 +238,11 @@ def build_agent_config(options: RunOptions, session_store: SessionStore, *, inte
         options.audio_config,
     )
     skills_paths = discover_skills_paths(options.workspaces)
-    policies = build_policies(auto_approve=options.auto_approve, interactive=interactive)
+    policies = build_policies(
+        auto_approve=options.auto_approve,
+        interactive=interactive,
+        approver=approver,
+    )
 
     # Suppress noisy internal google_genai.types warning emitted by SDK callable parsing.
     logging.getLogger("google_genai.types").setLevel(logging.ERROR)

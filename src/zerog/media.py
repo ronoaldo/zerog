@@ -217,8 +217,8 @@ def run_image_generation(
     output_path: Path,
     *,
     preset: str = "qwen-image-2.1",
-    width: int = 1024,
-    height: int = 1024,
+    width: int = 512,
+    height: int = 512,
     steps: int | None = None,
     input_image: Path | None = None,
     base_url: str | None = None,
@@ -588,8 +588,8 @@ def make_generate_image_tool(
     def generate_image(
         prompt: str,
         preset: str = "qwen-image-2.1",
-        width: int = 1024,
-        height: int = 1024,
+        width: int = 512,
+        height: int = 512,
         steps: int | None = None,
         input_image: str | None = None,
         output_path: str | None = None,
@@ -600,8 +600,8 @@ def make_generate_image_tool(
             prompt: Text description of the image to generate or edit instructions.
             preset: Model preset from sd-models.ini (e.g. 'qwen-image-2.1',
                 'qwen-image-2.1-edit', 'z-image-turbo', 'flux-schnell').
-            width: Output image width in pixels (default 1024).
-            height: Output image height in pixels (default 1024).
+            width: Output image width in pixels (default 512; use 1024 for higher detail).
+            height: Output image height in pixels (default 512; use 1024 for higher detail).
             steps: Optional override for diffusion sampling steps.
             input_image: Optional input image path for image editing presets.
             output_path: Optional output PNG path; defaults to assets/generated/.

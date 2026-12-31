@@ -59,8 +59,13 @@ class InteractiveApprover:
         return await asyncio.to_thread(self._prompt_sync, tool_name, args_summary)
 
 
-def build_policies(*, auto_approve: bool, interactive: bool) -> list[Any]:
-    """Build SDK policy list for interactive, auto-approved, or print mode."""
+def build_policies(
+    *,
+    auto_approve: bool,
+    interactive: bool,
+    approver: Any = None,
+) -> list[Any]:
+    """Build SDK policy list for interactive, auto-approved, print, or web mode."""
     from google.antigravity.hooks import policy
 
     if auto_approve:
@@ -70,5 +75,5 @@ def build_policies(*, auto_approve: bool, interactive: bool) -> list[Any]:
     if not interactive:
         return [*allow_safe, *(policy.deny(tool_name) for tool_name in MUTATING_TOOLS)]
 
-    approver = InteractiveApprover()
-    return [*allow_safe, *(policy.ask_user(tool_name, handler=approver) for tool_name in MUTATING_TOOLS)]
+    handler = approver if approver is not None else InteractiveApprover()
+    return [*allow_safe, *(policy.ask_user(tool_name, handler=handler) for tool_name in MUTATING_TOOLS)]

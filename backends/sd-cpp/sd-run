@@ -221,8 +221,8 @@ main() {
 
     load_ini_preset "$INI_PATH" "$preset"
 
-    local eff_width="${width:-${PRESET_CFG[width]:-1024}}"
-    local eff_height="${height:-${PRESET_CFG[height]:-1024}}"
+    local eff_width="${width:-${PRESET_CFG[width]:-512}}"
+    local eff_height="${height:-${PRESET_CFG[height]:-512}}"
     local eff_steps="${steps:-${PRESET_CFG[steps]:-}}"
     local eff_cfg="${PRESET_CFG[cfg-scale]:-}"
     local eff_sampler="${PRESET_CFG[sampling-method]:-}"
