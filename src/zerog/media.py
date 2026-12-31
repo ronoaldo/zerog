@@ -15,13 +15,7 @@ from typing import Callable
 import urllib.error
 import urllib.request
 
-
-def _normalize_server_root(base_url: str) -> str:
-    """Strip trailing slashes and optional /v1 suffix to get llama-server root URL."""
-    stripped = base_url.strip().rstrip("/")
-    if stripped.endswith("/v1"):
-        return stripped[:-3]
-    return stripped
+from zerog.models import normalize_server_root as _normalize_server_root
 
 
 def unload_llama_vram(base_url: str, timeout: float = 5.0) -> list[str]:

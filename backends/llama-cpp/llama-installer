@@ -346,6 +346,8 @@ check_only() {
         current_version_dir=$(dirname "$actual_bin_path")
         local current_build
         current_build=$(basename "$current_version_dir")
+        local normalized_build="${current_build%-rocm}"
+        normalized_build="${normalized_build%-vulkan}"
 
         local current_alias=""
         if [ -d "$INSTALL_BASE" ]; then
@@ -367,28 +369,28 @@ check_only() {
         # Check by target_channel if specified
         if [[ "$target_channel" == "stable" || "$target_channel" == "latest-stable" || "$target_channel" == "release" ]]; then
             log_info "Target channel: Stable ($latest_stable${latest_stable_build:+ / $latest_stable_build})"
-            if [[ "$current_alias" == "$latest_stable" || "$current_build" == "$latest_stable_build" ]]; then
+            if [[ "$current_alias" == "$latest_stable" || "$normalized_build" == "$latest_stable_build" ]]; then
                 log_success "You are already using the latest stable release: $latest_stable${latest_stable_build:+ (build $latest_stable_build)}"
             else
-                local curr_b_num="${current_build//[!0-9]/}"
+                local curr_b_num="${normalized_build//[!0-9]/}"
                 local stable_b_num="${latest_stable_build//[!0-9]/}"
                 if [[ -n "$curr_b_num" && -n "$stable_b_num" && "$curr_b_num" -gt "$stable_b_num" ]]; then
                     log_info "Your active build ($current_build) is newer than the latest stable release: $latest_stable (build $latest_stable_build)."
                     log_info "To switch to stable: './llama-installer stable'"
                 else
                     log_success "A new stable release is available: $latest_stable"
-                    local changelog_tag="${current_alias:-$current_build}"
+                    local changelog_tag="${current_alias:-$normalized_build}"
                     log_info "Changelog: https://github.com/$REPO/compare/$changelog_tag...$latest_stable"
                     log_info "Run './llama-installer stable' to install."
                 fi
             fi
         elif [[ "$target_channel" == "latest" || "$target_channel" == "build" || "$target_channel" == "latest-build" ]]; then
             log_info "Target channel: Latest Build ($latest_build)"
-            if [[ "$current_build" == "$latest_build" ]]; then
+            if [[ "$normalized_build" == "$latest_build" ]]; then
                 log_success "You are already using the latest build: $latest_build"
             else
                 log_success "A newer build is available: $latest_build (current: $current_build)"
-                log_info "Changelog: https://github.com/$REPO/compare/$current_build...$latest_build"
+                log_info "Changelog: https://github.com/$REPO/compare/$normalized_build...$latest_build"
                 log_info "Run './llama-installer' or './llama-installer latest' to update."
             fi
         else
@@ -398,9 +400,9 @@ check_only() {
 
             if [[ -n "$current_alias" && "$current_alias" =~ ^v[0-9]+ ]]; then
                 # Active version was installed as a stable tag
-                if [[ "$current_alias" == "$latest_stable" || "$current_build" == "$latest_stable_build" ]]; then
+                if [[ "$current_alias" == "$latest_stable" || "$normalized_build" == "$latest_stable_build" ]]; then
                     log_success "You are using the latest stable release: $latest_stable${latest_stable_build:+ (build $latest_stable_build)}"
-                    if [[ "$current_build" != "$latest_build" ]]; then
+                    if [[ "$normalized_build" != "$latest_build" ]]; then
                         log_info "A newer bleeding-edge build is also available: $latest_build (run './llama-installer latest' to switch to it)."
                     fi
                 else
@@ -410,13 +412,13 @@ check_only() {
                 fi
             else
                 # Active version is a build tag (bXXXX)
-                local curr_b_num="${current_build//[!0-9]/}"
+                local curr_b_num="${normalized_build//[!0-9]/}"
                 local latest_b_num="${latest_build//[!0-9]/}"
-                if [[ "$current_build" == "$latest_build" ]]; then
+                if [[ "$normalized_build" == "$latest_build" ]]; then
                     log_success "You are already using the latest build: $latest_build"
                 elif [[ -n "$curr_b_num" && -n "$latest_b_num" && "$curr_b_num" -lt "$latest_b_num" ]]; then
                     log_success "A newer build is available: $latest_build (current: $current_build)"
-                    log_info "Changelog: https://github.com/$REPO/compare/$current_build...$latest_build"
+                    log_info "Changelog: https://github.com/$REPO/compare/$normalized_build...$latest_build"
                     log_info "Run './llama-installer' or './llama-installer latest' to update."
                 else
                     log_success "Your current build is: $current_build"

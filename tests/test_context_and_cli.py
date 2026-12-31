@@ -84,6 +84,21 @@ class TestContextAndCli(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             self.assertIn('"cached_tokens": 80', lines[0])
 
+            # Legacy line (without newer fields) + malformed line are tolerated by load_telemetry
+            with store.telemetry_path.open("a", encoding="utf-8") as fh:
+                fh.write("not json\n")
+                fh.write(
+                    '{"timestamp": "2026-12-01T00:00:00+00:00", "conversation_id": "legacy", '
+                    '"model": "m", "workspace": "/w", "duration_s": 1.0, "prompt_tokens": 10, '
+                    '"cached_tokens": 0, "candidates_tokens": 5, "thoughts_tokens": 0, '
+                    '"total_tokens": 15, "session_total_tokens": 15}\n'
+                )
+            loaded = store.load_telemetry()
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[1].backend, "openai")
+            self.assertTrue(loaded[1].usage_reported)
+            self.assertEqual(len(store.load_telemetry(conversation_id="conv-123")), 1)
+
     def test_compaction_threshold(self) -> None:
         self.assertEqual(compute_compaction_threshold(102400, None), 71680)
         self.assertEqual(compute_compaction_threshold(102400, 40000), 40000)

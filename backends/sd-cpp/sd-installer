@@ -303,11 +303,24 @@ check_only() {
 
         log_info "Active version: ${current_tag:-unknown}"
         log_info "Latest release: $latest_tag"
-        if [[ "$current_tag" == "$latest_tag" ]]; then
-            log_success "You are already using the latest release: $latest_tag"
+        local normalized_current="$current_tag"
+        local current_flavor="vulkan"
+        if [[ "$current_tag" == *-rocm ]]; then
+            normalized_current="${current_tag%-rocm}"
+            current_flavor="rocm"
+        elif [[ "$current_tag" == *-vulkan ]]; then
+            normalized_current="${current_tag%-vulkan}"
+            current_flavor="vulkan"
+        fi
+
+        if [[ "$normalized_current" == "$latest_tag" && "$current_flavor" == "$GPU_FLAVOR" ]]; then
+            log_success "You are already using the latest release: $latest_tag ($current_flavor)"
+        elif [[ "$normalized_current" == "$latest_tag" ]]; then
+            log_info "Same release ($latest_tag) is installed with flavor '$current_flavor'; selected flavor is '$GPU_FLAVOR'."
+            log_info "Run './sd-installer' to switch to '$GPU_FLAVOR'."
         else
             log_success "A newer release is available: $latest_tag (current: ${current_tag:-none})"
-            log_info "Changelog: https://github.com/$REPO/compare/${current_tag}...$latest_tag"
+            log_info "Changelog: https://github.com/$REPO/compare/${normalized_current}...$latest_tag"
             log_info "Run './sd-installer' to update."
         fi
     else

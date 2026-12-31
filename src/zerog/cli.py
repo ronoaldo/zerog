@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from zerog.config import (
     load_config,
     resolve_value,
 )
-from zerog.context import SessionStore
+from zerog.context import SessionStore, aggregate_telemetry, format_telemetry_summary
 from zerog.media import (
     MediaResult,
     find_backend_script,
@@ -31,18 +32,16 @@ from zerog.media import (
 )
 from zerog.models import (
     DEFAULT_BASE_URL,
-    ResolvedModel,
-    ServerConnectionError,
-    fetch_server_models,
+    DEFAULT_LITERT_MODEL,
+    collect_model_catalog,
     find_llama_backend_dir,
     find_models_ini,
-    parse_models_ini,
+    format_model_catalog,
+    resolve_litert_model,
     resolve_model,
 )
 from zerog.search import SEARCH_PROVIDERS, detect_search_provider
 from zerog.status import collect_status, format_status
-
-DEFAULT_LITERT_MODEL = "~/.litert-lm/models/gemma4-26b/model.litertlm"
 
 _SERVER_SCRIPTS = {
     "start": "llama-launcher",
@@ -172,6 +171,30 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="Show zerog version, config, HF_HOME, ZEROG_MODELS_HOME, backends, and tools.",
     )
+    stats_parser = subparsers.add_parser(
+        "stats",
+        aliases=["usage"],
+        help="Show aggregated token, cache, and throughput stats from telemetry.jsonl.",
+    )
+    stats_parser.add_argument(
+        "--backend",
+        dest="stats_backend",
+        choices=("openai", "litert"),
+        default=None,
+        help="Filter telemetry records by backend.",
+    )
+    stats_parser.add_argument(
+        "--model",
+        dest="stats_model",
+        default=None,
+        help="Filter telemetry records by model name/alias substring.",
+    )
+    stats_parser.add_argument(
+        "--json",
+        dest="stats_json",
+        action="store_true",
+        help="Output aggregated stats as JSON.",
+    )
 
     server_parser = subparsers.add_parser(
         "server",
@@ -299,31 +322,27 @@ def _report_media_result(result: MediaResult) -> int:
     return 1
 
 
-def _cmd_models(base_url: str, models_ini: Path | None) -> int:
-    ini_path = find_models_ini(models_ini, Path.cwd())
-    ini_specs = parse_models_ini(ini_path) if ini_path else []
-    alias_by_section = {spec.section.lower(): spec.alias for spec in ini_specs if spec.alias}
-    section_by_alias = {spec.alias.lower(): spec.section for spec in ini_specs if spec.alias}
-
-    try:
-        server_models = fetch_server_models(base_url)
-    except ServerConnectionError as exc:
-        print(f"Server offline ({exc})", file=sys.stderr)
-        if ini_specs:
-            print(f"\nModels defined in {ini_path}:")
-            for spec in ini_specs:
-                alias_str = f" (alias: {spec.alias})" if spec.alias else ""
-                print(f"  - {spec.section}{alias_str} [ctx: {spec.ctx_size}]")
-            return 0
-        return 1
-
-    print(f"Models on {base_url}:")
-    for m in server_models:
-        marker = "*" if m.status == "loaded" else "-"
-        ctx = m.ctx_size or "N/A"
-        extra = alias_by_section.get(m.id.lower()) or section_by_alias.get(m.id.lower())
-        extra_str = f" <-> {extra}" if extra else ""
-        print(f"  {marker} {m.id} [{m.status}, ctx={ctx}]{extra_str}")
+def _cmd_models(
+    base_url: str,
+    models_ini: Path | None,
+    *,
+    backend: str = "openai",
+    litert_backend: str = "gpu",
+    default_model: str | None = None,
+) -> int:
+    ini_path = find_models_ini(models_ini, Path.cwd()) if backend != "litert" else None
+    catalog = collect_model_catalog(
+        backend=backend,
+        base_url=base_url,
+        models_ini_path=ini_path,
+        default_model=default_model,
+        litert_backend=litert_backend,
+    )
+    rendered = format_model_catalog(catalog)
+    if not catalog.server_reachable:
+        print(rendered, file=sys.stderr if not catalog.entries else sys.stdout)
+        return 0 if catalog.entries else 1
+    print(rendered)
     return 0
 
 
@@ -445,6 +464,24 @@ def _cmd_status(cfg: ZerogConfig, base_url: str, search_provider: str) -> int:
     return 0
 
 
+def _cmd_stats(
+    *,
+    backend: str | None = None,
+    model_filter: str | None = None,
+    as_json: bool = False,
+) -> int:
+    store = SessionStore()
+    records = store.load_telemetry()
+    if as_json:
+        summary = aggregate_telemetry(records, backend=backend, model_filter=model_filter)
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+    lines = format_telemetry_summary(records, backend=backend, model_filter=model_filter)
+    print("\n".join(lines))
+    print(f"Telemetry log: {store.telemetry_path}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for zerog."""
     parser = build_parser()
@@ -492,10 +529,32 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
 
+    backend = str(resolve_value(args.backend, ("ZEROG_BACKEND",), cfg.defaults.backend, "openai"))
+    if backend not in ("openai", "litert"):
+        print(f"Configuration error: Unsupported backend '{backend}'.", file=sys.stderr)
+        return 2
+
     if args.subcommand == "models":
-        return _cmd_models(base_url, args.models_ini)
+        default_model = (
+            resolve_value(args.model, ("ZEROG_LITERT_MODEL",), cfg.defaults.litert_model, DEFAULT_LITERT_MODEL)
+            if backend == "litert"
+            else resolve_value(args.model, ("ZEROG_MODEL",), cfg.defaults.model, None)
+        )
+        return _cmd_models(
+            base_url,
+            args.models_ini,
+            backend=backend,
+            litert_backend=args.litert_backend,
+            default_model=str(default_model) if default_model else None,
+        )
     if args.subcommand == "status":
         return _cmd_status(cfg, base_url, search_provider_name)
+    if args.subcommand in ("stats", "usage"):
+        return _cmd_stats(
+            backend=args.stats_backend,
+            model_filter=args.stats_model,
+            as_json=args.stats_json,
+        )
     if args.subcommand == "server":
         return _cmd_server(args.server_action, args.server_args, cfg)
     if args.subcommand == "image":
@@ -505,17 +564,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "audio":
         return _cmd_audio(args, cfg, base_url)
 
-    backend = str(resolve_value(args.backend, ("ZEROG_BACKEND",), cfg.defaults.backend, "openai"))
-    if backend not in ("openai", "litert"):
-        print(f"Configuration error: Unsupported backend '{backend}'.", file=sys.stderr)
-        return 2
-
     from zerog.agent_runner import RunOptions, run_print, run_repl
 
     cwd = Path.cwd().resolve()
     workspaces = [cwd, *[p.resolve() for p in args.add_dir]]
+    ini_path: Path | None = None
     if backend == "litert":
-        model_path = str(
+        default_model = str(
+            resolve_value(
+                None,
+                ("ZEROG_LITERT_MODEL",),
+                cfg.defaults.litert_model,
+                DEFAULT_LITERT_MODEL,
+            )
+        )
+        model_ref = str(
             resolve_value(
                 args.model,
                 ("ZEROG_LITERT_MODEL",),
@@ -523,13 +586,9 @@ def main(argv: list[str] | None = None) -> int:
                 DEFAULT_LITERT_MODEL,
             )
         )
-        resolved = ResolvedModel(
-            model_id=model_path,
-            source="litert",
-            ctx_size=65536,
-            server_reachable=True,
-        )
+        resolved = resolve_litert_model(model_ref)
     else:
+        default_model = resolve_value(None, ("ZEROG_MODEL",), cfg.defaults.model, None)
         requested_model = resolve_value(args.model, ("ZEROG_MODEL",), cfg.defaults.model, None)
         ini_path = find_models_ini(args.models_ini, cwd)
         resolved = resolve_model(requested_model, base_url, ini_path)
@@ -570,6 +629,8 @@ def main(argv: list[str] | None = None) -> int:
         audio_config=cfg.audio,
         hf_home=cfg.defaults.hf_home,
         models_home=cfg.defaults.models_home,
+        models_ini_path=ini_path,
+        default_model=str(default_model) if default_model else None,
     )
     session_store = SessionStore()
 
